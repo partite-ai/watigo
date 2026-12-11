@@ -102,6 +102,9 @@ func changers(f fs.File) map[string]func() error {
 	if c, ok := f.(ChtimesAter); ok {
 		m["ChtimesAt"] = func() error { return c.ChtimesAt("f", time.Now(), time.Now()) }
 	}
+	if c, ok := f.(LchtimesAter); ok {
+		m["LchtimesAt"] = func() error { return c.LchtimesAt("f", time.Now(), time.Now()) }
+	}
 	if c, ok := f.(MkdirAter); ok {
 		m["MkdirAt"] = func() error { return c.MkdirAt("d", 0o755) }
 	}

@@ -240,6 +240,13 @@ func lastElem(p string) string {
 	return p[strings.LastIndex(p, "/")+1:]
 }
 
+// namesDirectory is whether p, a path, can only name a directory: it ends
+// in a slash, ".", or "..".
+func namesDirectory(p string) bool {
+	e := lastElem(p)
+	return strings.HasSuffix(p, "/") || e == "." || e == ".."
+}
+
 // entryAt checks path for an operation on the entry it names: one that
 // names a directory by "." or ".." is invalid, as POSIX has it.
 func (d *descriptor) entryAt(p string) error {
@@ -746,6 +753,25 @@ func (d *descriptor) SetTimesAt(ctx context.Context, pf types.PathFlags, path st
 	a, m, err := timesOf(atime, mtime)
 	if err != nil {
 		return fsResult(err)
+	}
+	// A path ending in a slash, "." or ".." names a directory, following
+	// a symlink there, as in POSIX: what it names must be one.
+	if namesDirectory(path) {
+		if fi, err := d.stat(path, types.PathFlagsSymlinkFollow); err == nil && !fi.IsDir() {
+			return component.ResultError[struct{}](types.ErrorCodeNotDirectory)
+		}
+		return fsResult(c.ChtimesAt(path, a, m))
+	}
+	// Without symlink-follow, a symlink's own times are set. LchtimesAt is
+	// taken only from what has the ChtimesAt found, so that a wrapper
+	// overriding ChtimesAt isn't gone around through what it wraps.
+	if pf&types.PathFlagsSymlinkFollow == 0 {
+		if l, ok := c.(LchtimesAter); ok {
+			return fsResult(l.LchtimesAt(path, a, m))
+		}
+		if fi, err := d.stat(path, 0); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return component.ResultError[struct{}](types.ErrorCodeUnsupported)
+		}
 	}
 	return fsResult(c.ChtimesAt(path, a, m))
 }

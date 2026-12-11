@@ -76,6 +76,24 @@ func (d *rootDir) ChtimesAt(name string, atime, mtime time.Time) error {
 	return d.root.Chtimes(d.join(name), atime, mtime)
 }
 
+// LchtimesAt sets the times of name itself: a symlink's own, which
+// os.Root has no method for.
+func (d *rootDir) LchtimesAt(name string, atime, mtime time.Time) error {
+	p := d.join(name)
+	fi, err := d.root.Lstat(p)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSymlink == 0 {
+		// Not a symlink: its own times are those Chtimes sets.
+		return d.root.Chtimes(p, atime, mtime)
+	}
+	if err := lchtimesInRoot(d.root, p, atime, mtime); err != nil {
+		return &fs.PathError{Op: "lchtimes", Path: name, Err: err}
+	}
+	return nil
+}
+
 func (d *rootDir) MkdirAt(name string, perm fs.FileMode) error {
 	return d.root.Mkdir(d.join(name), perm)
 }
@@ -221,14 +239,15 @@ func (r *readOnlyFile) ReadlinkAt(name string) (string, error) {
 
 var errReadOnly = syscall.EROFS
 
-func (r *readOnlyFile) Chtimes(atime, mtime time.Time) error                { return errReadOnly }
-func (r *readOnlyFile) ChtimesAt(name string, atime, mtime time.Time) error { return errReadOnly }
-func (r *readOnlyFile) MkdirAt(name string, perm fs.FileMode) error         { return errReadOnly }
-func (r *readOnlyFile) RmdirAt(name string) error                           { return errReadOnly }
-func (r *readOnlyFile) UnlinkAt(name string) error                          { return errReadOnly }
-func (r *readOnlyFile) SymlinkAt(target, name string) error                 { return errReadOnly }
-func (r *readOnlyFile) Truncate(size int64) error                           { return errReadOnly }
-func (r *readOnlyFile) WriteAt(b []byte, off int64) (int, error)            { return 0, errReadOnly }
+func (r *readOnlyFile) Chtimes(atime, mtime time.Time) error                 { return errReadOnly }
+func (r *readOnlyFile) ChtimesAt(name string, atime, mtime time.Time) error  { return errReadOnly }
+func (r *readOnlyFile) LchtimesAt(name string, atime, mtime time.Time) error { return errReadOnly }
+func (r *readOnlyFile) MkdirAt(name string, perm fs.FileMode) error          { return errReadOnly }
+func (r *readOnlyFile) RmdirAt(name string) error                            { return errReadOnly }
+func (r *readOnlyFile) UnlinkAt(name string) error                           { return errReadOnly }
+func (r *readOnlyFile) SymlinkAt(target, name string) error                  { return errReadOnly }
+func (r *readOnlyFile) Truncate(size int64) error                            { return errReadOnly }
+func (r *readOnlyFile) WriteAt(b []byte, off int64) (int, error)             { return 0, errReadOnly }
 
 func (r *readOnlyFile) RenameAt(oldName string, newDir fs.File, newName string) error {
 	return errReadOnly

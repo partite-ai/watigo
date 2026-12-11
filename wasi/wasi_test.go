@@ -374,6 +374,10 @@ func TestCommandDirect(t *testing.T) {
 	if out := c.ok(t, wasi.Config{}, "cli"); out != "cwd=None terminals=false,false,false\n" {
 		t.Errorf("cli without Cwd: %q", out)
 	}
+	var tty ttyBuffer
+	if r := c.run(t, wasi.Config{Stdin: ttyReader{strings.NewReader("")}, Stdout: &tty}, "cli"); r.err != nil || tty.String() != "cwd=None terminals=true,true,false\n" {
+		t.Errorf("cli with terminals: %q, %v", tty.String(), r.err)
+	}
 	at := time.Unix(2e9, 123)
 	if out := c.ok(t, wasi.Config{Now: func() time.Time { return at }}, "clocks"); out != "1 0.1 true 2000000000000000123\n" {
 		t.Errorf("clocks: %q", out)
@@ -467,3 +471,12 @@ func TestWrongWorld(t *testing.T) {
 		t.Error("NewProxy of a command succeeded")
 	}
 }
+
+// ttyBuffer and ttyReader are streams that say they're terminals.
+type ttyBuffer struct{ bytes.Buffer }
+
+func (*ttyBuffer) IsTerminal() bool { return true }
+
+type ttyReader struct{ io.Reader }
+
+func (ttyReader) IsTerminal() bool { return true }

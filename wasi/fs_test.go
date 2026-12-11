@@ -1091,6 +1091,205 @@ func TestSetTimes(t *testing.T) {
 	}
 }
 
+// set-times-at without symlink-follow sets a symlink's own times, wherever
+// it points, and with it, or with a final slash, those of what it links
+// to, inside the filesystem only.
+func TestSetTimesAtSymlink(t *testing.T) {
+	ctx := context.Background()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir, root := newTempRoot(t, map[string]string{"f": "x", "sub/": ""})
+	symlinkOrSkip(t, "f", filepath.Join(dir, "l"))
+	symlinkOrSkip(t, filepath.Join("..", "f"), filepath.Join(dir, "sub", "l"))
+	symlinkOrSkip(t, "missing", filepath.Join(dir, "dangling"))
+	symlinkOrSkip(t, outside, filepath.Join(dir, "out"))
+	symlinkOrSkip(t, "sub", filepath.Join(dir, "dl"))
+	old := time.Unix(1e9, 0)
+	for _, p := range []string{outside, filepath.Join(dir, "f"), filepath.Join(dir, "sub")} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := preopenHeld(t, RootFS(root))
+	at := func(s uint64) types.NewTimestamp {
+		return types.NewTimestampTimestamp{Value: types.Datetime{Seconds: s}}
+	}
+	// times are p's access and modification times, in seconds, not
+	// following a symlink.
+	times := func(p string) [2]uint64 {
+		t.Helper()
+		st, err := res1(d.StatAt(ctx, 0, p))
+		if err != nil {
+			t.Fatalf("stat-at %s: %v", p, err)
+		}
+		return [2]uint64{st.DataAccessTimestamp.Val.Seconds, st.DataModificationTimestamp.Val.Seconds}
+	}
+	set := func(pf types.PathFlags, p string, atime, mtime types.NewTimestamp) error {
+		t.Helper()
+		return res0(d.SetTimesAt(ctx, pf, p, atime, mtime))
+	}
+	follow := types.PathFlagsSymlinkFollow
+
+	if err := set(0, "l", at(5e9), at(5e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("l"); got != [2]uint64{5e9, 5e9} {
+		t.Errorf("l's own times are %v", got)
+	}
+	if got := times("f"); got != [2]uint64{1e9, 1e9} {
+		t.Errorf("setting l's times set f's to %v", got)
+	}
+	// Unchanged, the access time stays.
+	if err := set(0, "l", types.NewTimestampNoChange{}, at(4e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("l"); got != [2]uint64{5e9, 4e9} {
+		t.Errorf("l's times are %v, the access time unchanged", got)
+	}
+	// Following l reads it, which may set its access time (Linux's
+	// relatime does): only its modification time stays.
+	if err := set(follow, "l", at(6e9), at(6e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got, l := times("f"), times("l"); got != [2]uint64{6e9, 6e9} || l[1] != 4e9 {
+		t.Errorf("following l: f's times are %v, l's %v", got, l)
+	}
+	// In a subdirectory.
+	if err := set(0, "sub/l", at(7e9), at(7e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got, f := times("sub/l"), times("f"); got != [2]uint64{7e9, 7e9} || f != [2]uint64{6e9, 6e9} {
+		t.Errorf("sub/l's times are %v, f's %v", got, f)
+	}
+	// A symlink to nothing has times of its own.
+	if err := set(0, "dangling", at(8e9), at(8e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("dangling"); got != [2]uint64{8e9, 8e9} {
+		t.Errorf("dangling's times are %v", got)
+	}
+	if err := set(follow, "dangling", at(8e9), at(8e9)); err != types.ErrorCodeNoEntry {
+		t.Errorf("following dangling gives %v, want no-entry", err)
+	}
+	// A symlink out of the filesystem has times of its own, and what it
+	// links to is out of reach.
+	if err := set(0, "out", at(9e9), at(9e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("out"); got != [2]uint64{9e9, 9e9} {
+		t.Errorf("out's times are %v", got)
+	}
+	if err := set(follow, "out", at(9e9), at(9e9)); err == nil {
+		t.Error("following out succeeded")
+	}
+	if fi, err := os.Stat(outside); err != nil || !fi.ModTime().Equal(old) {
+		t.Errorf("the file outside: %v, mtime %v", err, fi.ModTime())
+	}
+	// A final slash follows.
+	if err := set(0, "dl/", at(3e9), at(3e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("sub"); got != [2]uint64{3e9, 3e9} {
+		t.Errorf("dl/ set sub's times to %v", got)
+	}
+	// So does a final ".".
+	if err := set(0, "dl/.", at(25e8), at(25e8)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("sub"); got != [2]uint64{25e8, 25e8} {
+		t.Errorf("dl/. set sub's times to %v", got)
+	}
+	// What a path ending in a slash or "." names must be a directory.
+	for _, p := range []string{"f/", "f/.", "l/"} {
+		for _, pf := range []types.PathFlags{0, follow} {
+			if err := set(pf, p, at(2e9), at(2e9)); err != types.ErrorCodeNotDirectory {
+				t.Errorf("set-times-at %s (flags %v) gives %v, want not-directory", p, pf, err)
+			}
+		}
+	}
+	if got := times("f"); got != [2]uint64{6e9, 6e9} {
+		t.Errorf("f's times are %v, after failing to set them", got)
+	}
+	// Not a symlink, its times are set either way.
+	if err := set(0, "f", at(2e9), at(2e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("f"); got != [2]uint64{2e9, 2e9} {
+		t.Errorf("f's times are %v", got)
+	}
+
+	// Without LchtimesAt, a symlink's own times can't be set; a file's are.
+	d = preopenHeld(t, noLchtimesFS{RootFS(root)})
+	if err := set(0, "l", at(5e9), at(5e9)); err != types.ErrorCodeUnsupported {
+		t.Errorf("without LchtimesAt, set-times-at of a symlink gives %v, want unsupported", err)
+	}
+	if err := set(0, "f", at(3e9), at(3e9)); err != nil {
+		t.Fatal(err)
+	}
+	if got := times("f"); got != [2]uint64{3e9, 3e9} {
+		t.Errorf("without LchtimesAt, f's times are %v", got)
+	}
+
+	// A wrapper overriding ChtimesAt isn't gone around through the
+	// LchtimesAt of what it wraps.
+	d = preopenHeld(t, denyChtimesFS{RootFS(root)})
+	if err := set(0, "f", at(1e9), at(1e9)); err != types.ErrorCodeNotPermitted {
+		t.Errorf("set-times-at of a file, ChtimesAt denying, gives %v, want not-permitted", err)
+	}
+	if err := set(0, "l", at(1e9), at(1e9)); err != types.ErrorCodeUnsupported {
+		t.Errorf("set-times-at of a symlink, ChtimesAt denying, gives %v, want unsupported", err)
+	}
+	if f, l := times("f"), times("l"); f != [2]uint64{3e9, 3e9} || l[1] != 4e9 {
+		t.Errorf("ChtimesAt denying, f's times are %v, l's %v", f, l)
+	}
+}
+
+// denyChtimesFS is a filesystem whose directories deny ChtimesAt, and
+// otherwise are what they wrap.
+type denyChtimesFS struct{ fs.FS }
+
+func (n denyChtimesFS) Open(name string) (fs.File, error) {
+	f, err := n.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return denyChtimesDir{f}, nil
+}
+
+type denyChtimesDir struct{ fs.File }
+
+func (d denyChtimesDir) Unwrap() fs.File                            { return d.File }
+func (denyChtimesDir) ChtimesAt(string, time.Time, time.Time) error { return syscall.EPERM }
+
+// noLchtimesFS is a filesystem whose directories have its own
+// directories' methods but LchtimesAt.
+type noLchtimesFS struct{ fs.FS }
+
+func (n noLchtimesFS) Open(name string) (fs.File, error) {
+	f, err := n.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return noLchtimesDir{f}, nil
+}
+
+type noLchtimesDir struct{ fs.File }
+
+func (d noLchtimesDir) OpenAt(name string, flag int, perm fs.FileMode) (fs.File, error) {
+	return d.File.(OpenAter).OpenAt(name, flag, perm)
+}
+func (d noLchtimesDir) StatAt(name string) (fs.FileInfo, error) {
+	return d.File.(StatAter).StatAt(name)
+}
+func (d noLchtimesDir) LstatAt(name string) (fs.FileInfo, error) {
+	return d.File.(LstatAter).LstatAt(name)
+}
+func (d noLchtimesDir) ChtimesAt(name string, atime, mtime time.Time) error {
+	return d.File.(ChtimesAter).ChtimesAt(name, atime, mtime)
+}
+
 // stat and stat-at: a file's type, size, links and times; stat-at follows
 // a symlink only if asked to.
 func TestStat(t *testing.T) {

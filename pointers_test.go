@@ -44,6 +44,11 @@ var callsKeepingPointers = map[string]bool{
 	"Call6":       true,
 	"rawSyscall":  true, // assembly (darwin's libc trampoline)
 	"RawSyscall6": true, // assembly
+	// syscall's Syscall and Syscall6: unsafe.Pointer's rule 4 keeps p
+	// alive, and a goroutine's stack doesn't move while it's in a system
+	// call.
+	"Syscall":  true,
+	"Syscall6": true,
 }
 
 func TestGoPointersReachNativeCodeSafely(t *testing.T) {

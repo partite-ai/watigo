@@ -88,6 +88,16 @@ type ChtimesAter interface {
 	ChtimesAt(name string, atime, mtime time.Time) error
 }
 
+// LchtimesAter is a directory that can set the times of a file in it
+// without following a final symlink: a symlink's own times. A zero time
+// leaves its time unchanged. It is used only on the ChtimesAter itself,
+// not found through what that wraps. Without it, set-times-at without
+// symlink-follow sets the times of a file that isn't a symlink with
+// ChtimesAt, and fails with unsupported on one that is.
+type LchtimesAter interface {
+	LchtimesAt(name string, atime, mtime time.Time) error
+}
+
 // MkdirAter is a directory that can make a directory in it.
 type MkdirAter interface {
 	MkdirAt(name string, perm fs.FileMode) error

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -80,14 +81,63 @@ func TestExitPanics(t *testing.T) {
 	}
 }
 
-// The standard streams are never terminals.
-func TestNoTerminals(t *testing.T) {
+// A standard stream is a terminal if its IsTerminal method says so, or
+// else if its host descriptor is one.
+func TestTerminals(t *testing.T) {
 	ctx := context.Background()
-	var nt noTerminal
-	if nt.GetTerminalStdin(ctx).Some || nt.GetTerminalStdout(ctx).Some || nt.GetTerminalStderr(ctx).Some {
-		t.Error("a get-terminal-* function returned a terminal")
+	terminals := func(c Config) [3]bool {
+		t.Helper()
+		w := (*terminalImpl)(c.newState())
+		return [3]bool{w.GetTerminalStdin(ctx).Some, w.GetTerminalStdout(ctx).Some, w.GetTerminalStderr(ctx).Some}
+	}
+	if got := terminals(Config{}); got != [3]bool{} {
+		t.Errorf("no streams: %v", got)
+	}
+	if got := terminals(Config{Stdin: strings.NewReader(""), Stdout: &bytes.Buffer{}}); got != [3]bool{} {
+		t.Errorf("in-memory streams: %v", got)
+	}
+	if got := terminals(Config{Stdin: terminalSays(true), Stdout: terminalSays(false), Stderr: terminalSays(true)}); got != [3]bool{true, false, true} {
+		t.Errorf("streams with IsTerminal: %v", got)
+	}
+
+	// Host files that aren't terminals: a pipe, and the null device (which
+	// is a character device).
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	if got := terminals(Config{Stdin: r, Stdout: w, Stderr: null}); got != [3]bool{} {
+		t.Errorf("a pipe and the null device: %v", got)
+	}
+
+	// A host terminal, unless IsTerminal says otherwise.
+	tty := openTestTerminal(t)
+	if got := terminals(Config{Stdin: tty, Stdout: tty, Stderr: tty}); got != [3]bool{true, true, true} {
+		t.Errorf("a terminal: %v", got)
+	}
+	if got := terminals(Config{Stdout: notTerminal{tty}}); got[1] {
+		t.Error("a terminal whose IsTerminal says it isn't is one")
 	}
 }
+
+// terminalSays is a stream (empty, or discarding) whose IsTerminal is it.
+type terminalSays bool
+
+func (terminalSays) Read([]byte) (int, error)    { return 0, io.EOF }
+func (terminalSays) Write(b []byte) (int, error) { return len(b), nil }
+func (s terminalSays) IsTerminal() bool          { return bool(s) }
+
+// notTerminal is a file whose IsTerminal says it isn't a terminal.
+type notTerminal struct{ *os.File }
+
+func (notTerminal) IsTerminal() bool { return false }
 
 // flushWriter records writes and flushes.
 type flushWriter struct {

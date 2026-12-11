@@ -102,8 +102,13 @@ The rest of the world, as the program sees it:
   before 1970 reads as 0. A wait longer than `time.Duration` can hold
   (about 292 years, as programs ask for to wait forever) saturates rather
   than wrapping into the past.
-- **Terminals.** The standard streams are never terminals: the
-  `get-terminal-*` functions return none.
+- **Terminals.** A standard stream is a terminal (its `get-terminal-*`
+  function returns one) if it has an `IsTerminal() bool` method that says
+  so, or else if it is a host terminal: an `*os.File`, or another
+  `syscall.Conn`, whose descriptor is a terminal (a console on Windows).
+  `os.Stdout` is one when the host's output is; a `bytes.Buffer` never is,
+  and a wrapper that forwards to a terminal (an SSH session's, say) says so
+  with `IsTerminal`. Each store asks once, as it's made.
 - **Random.** One call returns at most 64 MiB; asking for more traps, so the
   host doesn't allocate whatever a program asks for.
 
@@ -195,7 +200,7 @@ method of the `fs.File`, and fails with `unsupported` on a file without it.
   `invalid-seek`.
 - **A directory's operations on a path inside it:** `OpenAter` (with
   `os.OpenFile`'s flags), `StatAter`, `LstatAter`, `ReadlinkAter`,
-  `ChtimesAter`, `MkdirAter`, `RmdirAter`, `UnlinkAter`, `SymlinkAter`,
+  `ChtimesAter`, `LchtimesAter`, `MkdirAter`, `RmdirAter`, `UnlinkAter`, `SymlinkAter`,
   `RenameAter` and `LinkAter`. If the preopen's directory has no `OpenAt`,
   the preopen is used as an `ImmutableFS`: its files are opened by path
   from the root.
@@ -223,7 +228,10 @@ method of the `fs.File`, and fails with `unsupported` on a file without it.
 
 - **`RootFS(*os.Root)`** is a host directory, writable, with every
   capability. No path or symlink leads out of the root. The caller closes the
-  root, after the stores using it.
+  root, after the stores using it. On Linux and macOS, `os.Root` opens each
+  directory on a path to read it, so nothing is reached through a directory
+  the process may search but not read (mode `0311`, say): it fails with
+  `access`, where a plain path would work.
 - **`ImmutableFS{FS}`** is any `fs.FS` that never changes (`embed.FS`,
   `fstest.MapFS`), read-only. Its directories look paths up from the FS's
   root each time, which is only correct because the FS doesn't change.
@@ -250,6 +258,16 @@ filesystem:
 - **`open-at` without `symlink-follow`** doesn't open a symlink, failing with
   `loop`, as `O_NOFOLLOW` does. It checks with `LstatAt`; a filesystem
   without `LstatAter` follows symlinks.
+- **`set-times-at` without `symlink-follow`** sets a symlink's own times,
+  with `LchtimesAt`, and with it those of what it links to. A path ending
+  in a slash, `.` or `..` follows the symlink, and fails with
+  `not-directory` unless it names a directory, as in POSIX. `LchtimesAt`
+  is used only on the directory whose `ChtimesAt` is, not found through
+  what that wraps, so a wrapper overriding `ChtimesAt` decides. A
+  filesystem without `LchtimesAter` sets the times of anything but a
+  symlink, and fails with `unsupported` on one. On macOS, `RootFS` sets a
+  symlink's times to the microsecond (package `syscall` reaches only
+  `futimes`).
 - **`open-at`** refuses `create` with `directory`, and `truncate` without
   write, with `invalid`; a directory opened to write is `is-directory`.
 - **Removing or replacing `.` or `..`** is `invalid` (or `exist`, for

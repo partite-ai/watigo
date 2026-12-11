@@ -44,6 +44,7 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/partite-ai/watigo"
@@ -84,6 +85,12 @@ type Config struct {
 	// and writes Stdout and Stderr from goroutines of its own: given to
 	// more than one store, they must be safe for concurrent use, and a
 	// reader's bytes go to whichever store reads first.
+	//
+	// The program sees a stream as a terminal (wasi:cli's terminal-stdin,
+	// terminal-stdout and terminal-stderr) if it has an IsTerminal() bool
+	// method that says so, or else if it is a host terminal (a console on
+	// Windows): an *os.File, or another syscall.Conn, whose descriptor is
+	// one. Each store asks once, as it's made.
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 
@@ -248,6 +255,9 @@ type storeState struct {
 	start time.Time // the monotonic clock's zero
 	stdin *source   // shared by every stdin stream, as there is one stdin
 
+	// Whether the standard streams are terminals, as Config's comment says.
+	stdinTerminal, stdoutTerminal, stderrTerminal bool
+
 	// What the store's programs hold, for the limits.
 	openFiles         atomic.Int64
 	outgoingRequests  atomic.Int64
@@ -300,6 +310,9 @@ func WithConfig(cfg Config) watigo.StoreOption { return watigo.WithLocal(configs
 // newState is a store's WASI as c configures it.
 func (c Config) newState() *storeState {
 	w := &storeState{cfg: c, start: time.Now(), preopens: make([]preopenDir, len(c.Preopens))}
+	w.stdinTerminal = isTerminalStream(c.Stdin)
+	w.stdoutTerminal = isTerminalStream(c.Stdout)
+	w.stderrTerminal = isTerminalStream(c.Stderr)
 	if w.cfg.Stdin == nil {
 		w.cfg.Stdin = strings.NewReader("")
 	}
@@ -363,9 +376,9 @@ func Define(l *component.Linker) error {
 		stderr.Define(l, func(s *watigo.Store) stderr.Impl { return (*stdioImpl)(storeStateOf(s)) }),
 		terminalinput.Define(l, func(*watigo.Store) terminalinput.Impl { return nil }),
 		terminaloutput.Define(l, func(*watigo.Store) terminaloutput.Impl { return nil }),
-		terminalstdin.Define(l, func(*watigo.Store) terminalstdin.Impl { return noTerminal{} }),
-		terminalstdout.Define(l, func(*watigo.Store) terminalstdout.Impl { return noTerminal{} }),
-		terminalstderr.Define(l, func(*watigo.Store) terminalstderr.Impl { return noTerminal{} }),
+		terminalstdin.Define(l, func(s *watigo.Store) terminalstdin.Impl { return (*terminalImpl)(storeStateOf(s)) }),
+		terminalstdout.Define(l, func(s *watigo.Store) terminalstdout.Impl { return (*terminalImpl)(storeStateOf(s)) }),
+		terminalstderr.Define(l, func(s *watigo.Store) terminalstderr.Impl { return (*terminalImpl)(storeStateOf(s)) }),
 		monotonicclock.Define(l, func(s *watigo.Store) monotonicclock.Impl { return (*monotonicImpl)(storeStateOf(s)) }),
 		wallclock.Define(l, func(s *watigo.Store) wallclock.Impl { return (*wallImpl)(storeStateOf(s)) }),
 		random.Define(l, func(s *watigo.Store) random.Impl { return (*randomImpl)(storeStateOf(s)) }),
@@ -467,17 +480,55 @@ func (w *stdioImpl) GetStderr(ctx context.Context) streams.OutputStream {
 	return streams.NewOutputStream(&writerStream{w: w.cfg.Stderr})
 }
 
-// noTerminal: the standard streams are never terminals.
-type noTerminal struct{}
+// terminalImpl is terminal-stdin, terminal-stdout and terminal-stderr: a
+// stream that is a terminal has one, which has nothing to it.
+type terminalImpl storeState
 
-func (noTerminal) GetTerminalStdin(ctx context.Context) component.Option[terminalinput.TerminalInput] {
-	return component.None[terminalinput.TerminalInput]()
+// terminal is a terminal-input or terminal-output.
+type terminal struct{}
+
+func (w *terminalImpl) GetTerminalStdin(ctx context.Context) component.Option[terminalinput.TerminalInput] {
+	if !w.stdinTerminal {
+		return component.None[terminalinput.TerminalInput]()
+	}
+	return component.Some(terminalinput.NewTerminalInput(terminal{}))
 }
-func (noTerminal) GetTerminalStdout(ctx context.Context) component.Option[terminaloutput.TerminalOutput] {
-	return component.None[terminaloutput.TerminalOutput]()
+
+func (w *terminalImpl) GetTerminalStdout(ctx context.Context) component.Option[terminaloutput.TerminalOutput] {
+	return terminalOutputIf(w.stdoutTerminal)
 }
-func (noTerminal) GetTerminalStderr(ctx context.Context) component.Option[terminaloutput.TerminalOutput] {
-	return component.None[terminaloutput.TerminalOutput]()
+
+func (w *terminalImpl) GetTerminalStderr(ctx context.Context) component.Option[terminaloutput.TerminalOutput] {
+	return terminalOutputIf(w.stderrTerminal)
+}
+
+func terminalOutputIf(is bool) component.Option[terminaloutput.TerminalOutput] {
+	if !is {
+		return component.None[terminaloutput.TerminalOutput]()
+	}
+	return component.Some(terminaloutput.NewTerminalOutput(terminal{}))
+}
+
+// isTerminalStream is whether a standard stream is a terminal: what its
+// IsTerminal method says, if it has one, or else whether its host
+// descriptor is a terminal.
+func isTerminalStream(s any) bool {
+	if t, ok := s.(interface{ IsTerminal() bool }); ok {
+		return t.IsTerminal()
+	}
+	sc, ok := s.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var is bool
+	if rc.Control(func(fd uintptr) { is = isTerminalFD(fd) }) != nil {
+		return false
+	}
+	return is
 }
 
 // ---------------------------------------------------------------------------
