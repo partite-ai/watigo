@@ -15,6 +15,7 @@ import (
 	"runtime/trace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -72,26 +73,23 @@ func TestRuntimeReadersDuringExits(t *testing.T) {
 
 	// Execution traces: each start records every goroutine's state and
 	// stack, so a goroutine that is in native code then is unwound from the
-	// recorded frame pointer.
-	dir := t.TempDir()
-	var traces []string
+	// recorded frame pointer. They're kept in memory until the readers
+	// stop, so that no file I/O slows them.
+	var traceBufs []*bytes.Buffer
+	var nTraces, nStacks atomic.Int32
+	var notTracing atomic.Bool
 	readers.Go(func() {
-		for i := 0; running(); i++ {
-			name := filepath.Join(dir, fmt.Sprintf("%d.trace", i))
-			f, err := os.Create(name)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if err := trace.Start(f); err != nil {
-				f.Close()
+		for running() {
+			b := new(bytes.Buffer)
+			if err := trace.Start(b); err != nil {
 				t.Logf("not tracing: %v", err) // e.g. go test -trace
+				notTracing.Store(true)
 				return
 			}
 			time.Sleep(time.Millisecond)
 			trace.Stop()
-			f.Close()
-			traces = append(traces, name)
+			traceBufs = append(traceBufs, b)
+			nTraces.Add(1)
 			time.Sleep(20 * time.Millisecond)
 		}
 	})
@@ -104,15 +102,35 @@ func TestRuntimeReadersDuringExits(t *testing.T) {
 			var b bytes.Buffer
 			pprof.Lookup("goroutine").WriteTo(&b, 1)
 			profiles = append(profiles, b.String())
+			nStacks.Add(1)
 			time.Sleep(time.Millisecond)
 		}
 	})
 
 	time.Sleep(10 * time.Millisecond) // let a trace start first
 	// ~2 ms at a time in native code: longer than these readers keep the
-	// world stopped, so they find goroutines still in it.
-	runExits(t, 10, 20, 5_000_000)
+	// world stopped, so they find goroutines still in it. Each reader only
+	// samples, so the exits run until there are enough samples, however
+	// slow the machine (a round is ~0.6 s on a laptop, and many times that
+	// on a small CI runner), for at most a minute.
+	deadline := time.Now().Add(time.Minute)
+	for {
+		runExits(t, 10, 20, 5_000_000)
+		enough := nStacks.Load() >= 50 && (notTracing.Load() || nTraces.Load() >= 10)
+		if enough || t.Failed() || time.Now().After(deadline) {
+			break
+		}
+	}
 	halt()
+	dir := t.TempDir()
+	var traces []string
+	for i, b := range traceBufs {
+		name := filepath.Join(dir, fmt.Sprintf("%d.trace", i))
+		if err := os.WriteFile(name, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		traces = append(traces, name)
+	}
 
 	// runtime.Stack: "goroutine N [syscall]:" blocks, then frames.
 	resumed := 0
