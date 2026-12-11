@@ -36,6 +36,16 @@
         br $l))
     local.get $acc)
 
+  ;; Calls into Go once (gc_and_grow(depth)) and then, back in native code,
+  ;; stores 1 at addr and spins until Go stores a nonzero word at addr+4: it
+  ;; holds a goroutine in native code after an exit for as long as Go wants
+  ;; (exits_test.go).
+  (func (export "exit_then_spin") (param $depth i32) (param $addr i32)
+    local.get $depth call $gc_and_grow drop
+    local.get $addr i32.const 1 i32.store
+    (loop $spin
+      local.get $addr i32.load offset=4 i32.eqz br_if $spin))
+
   ;; memory.grow goes through the memory_grow builtin.
   (func (export "grow") (param i32) (result i32)
     local.get 0 memory.grow)
