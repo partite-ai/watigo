@@ -8,6 +8,10 @@ license = "Apache-2.0 WITH LLVM-exception"
 name = "wasicomp"
 path = "src/main.rs"
 
+[dependencies]
+# WASI's functions that Rust's std doesn't call, for the cases that test them.
+wasip2 = "=1.0.4"
+
 [profile.release]
 opt-level = "s"
 debug = false

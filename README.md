@@ -102,7 +102,7 @@ root, as in `go run ./examples/core`.
 | `watigo` | engines, stores, limits, per-store host state (`Local`), core modules, linking, calls, traps, cancellation |
 | `component` | the component model: compiling, linking, instantiating, calling, resources, Go values |
 | `component/types` | component-model types as plain data |
-| `wasi` | WASI 0.2: cli, io, clocks, random, filesystem, http (sockets is a stub) |
+| `wasi` | WASI 0.2: cli, io, clocks, random, filesystem, http, sockets |
 | `cache` | a compile cache in a directory |
 | `cmd/witgen` | Go bindings from WIT |
 

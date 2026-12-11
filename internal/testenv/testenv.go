@@ -75,4 +75,4 @@ func Component(t testing.TB, e *watigo.Engine, name string) *component.Component
 
 // Components are the test components with artifacts: the ones
 // TestWriteArtifacts regenerates.
-var Components = []string{"guest", "resguest", "worldguest", "wasicmd", "httpproxy"}
+var Components = []string{"guest", "resguest", "worldguest", "wasicmd", "httpproxy", "sockcmd"}

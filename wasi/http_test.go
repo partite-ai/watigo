@@ -363,3 +363,117 @@ func TestProxyPendingBodyRead(t *testing.T) {
 		t.Fatalf("the server kept the connection: %v", err)
 	}
 }
+
+// How Handle ends when the program does: a response left unfinished is
+// cut short (http.ErrAbortHandler), one never set is a 500, and an
+// outparam kept to set in a later call traps then.
+func TestProxyHandleEndings(t *testing.T) {
+	p := newProxyTest(t)
+	t.Run("unfinished", func(t *testing.T) {
+		resp, body, err := p.serve(t, wasi.Config{}, httptest.NewRequest("GET", "/unfinished", nil))
+		if !errors.Is(err, http.ErrAbortHandler) || resp.StatusCode != 200 || body != "partial" {
+			t.Fatalf("%d %q, %v", resp.StatusCode, body, err)
+		}
+		if !strings.Contains(err.Error(), "unfinished") {
+			t.Errorf("the error doesn't say why: %v", err)
+		}
+	})
+	t.Run("trap while writing", func(t *testing.T) {
+		resp, body, err := p.serve(t, wasi.Config{}, httptest.NewRequest("GET", "/unfinished-trap", nil))
+		var trap *watigo.Trap
+		if !errors.Is(err, http.ErrAbortHandler) || !errors.As(err, &trap) || resp.StatusCode != 200 || body != "partial" {
+			t.Fatalf("%d %q, %v", resp.StatusCode, body, err)
+		}
+	})
+	t.Run("no response", func(t *testing.T) {
+		resp, _, err := p.serve(t, wasi.Config{}, httptest.NewRequest("GET", "/no-response", nil))
+		if err == nil || !strings.Contains(err.Error(), "without a response") || resp.StatusCode != 500 {
+			t.Fatalf("%d, %v", resp.StatusCode, err)
+		}
+	})
+	t.Run("set after return", func(t *testing.T) {
+		s := watigo.NewStore(p.e, wasi.WithConfig(wasi.Config{}))
+		defer s.Close()
+		inst, err := p.pre.Instantiate(context.Background(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		if err := p.proxy.Handle(context.Background(), inst, rec, httptest.NewRequest("GET", "/keep", nil)); err == nil || rec.Code != 500 {
+			t.Fatalf("keep: %d, %v", rec.Code, err)
+		}
+		first := rec.Body.String()
+		rec2 := httptest.NewRecorder()
+		err = p.proxy.Handle(context.Background(), inst, rec2, httptest.NewRequest("GET", "/set-kept", nil))
+		var trap *watigo.Trap
+		if !errors.As(err, &trap) || !strings.Contains(err.Error(), "after its request was handled") || rec2.Code != 500 {
+			t.Fatalf("setting a kept outparam: %d, %v", rec2.Code, err)
+		}
+		if rec.Body.String() != first {
+			t.Errorf("the first request's response changed: %q", rec.Body.String())
+		}
+	})
+}
+
+// The incoming request as the program sees it: scheme http, or https with
+// TLS; authority r.Host; any method.
+func TestProxyRequestInfo(t *testing.T) {
+	p := newProxyTest(t)
+	r := httptest.NewRequest("PROPFIND", "http://example.com:8080/info", nil)
+	_, body, err := p.serve(t, wasi.Config{}, r)
+	if err != nil || body != `Some(Scheme::Http) Some("example.com:8080") PROPFIND` {
+		t.Errorf("%q, %v", body, err)
+	}
+	r = httptest.NewRequest("PUT", "https://secure.example/info", nil)
+	_, body, err = p.serve(t, wasi.Config{}, r)
+	if err != nil || body != `Some(Scheme::Https) Some("secure.example") PUT` {
+		t.Errorf("with TLS: %q, %v", body, err)
+	}
+}
+
+// A content-length from the program is kept only as one value of digits;
+// net/http holds the body to it.
+func TestProxyContentLength(t *testing.T) {
+	p := newProxyTest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := watigo.NewStore(p.e, wasi.WithConfig(wasi.Config{}))
+		defer s.Close()
+		inst, err := p.pre.Instantiate(r.Context(), s)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := p.proxy.Handle(r.Context(), inst, w, r); err != nil {
+			if errors.Is(err, http.ErrAbortHandler) {
+				panic(http.ErrAbortHandler)
+			}
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	get := func(cl string) (*http.Response, string, error) {
+		req, _ := http.NewRequest("GET", srv.URL+"/content-length", nil)
+		req.Header.Set("X-Cl", cl)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		return resp, string(b), err
+	}
+	if resp, body, err := get("5"); err != nil || resp.ContentLength != 5 || body != "hello" {
+		t.Errorf("content-length 5: %v, %q, %v", resp, body, err)
+	}
+	for _, cl := range []string{"5,5", "4,6", "+5", "five", ""} {
+		resp, body, err := get(cl)
+		if err != nil || resp.ContentLength != -1 || body != "hello" {
+			t.Errorf("content-length %q: kept as %d, %q, %v", cl, resp.ContentLength, body, err)
+		}
+	}
+	// A length the body doesn't match: net/http holds the body to it, so
+	// the client sees a short or cut-off response, not a longer one.
+	if _, body, err := get("3"); err == nil && body != "hel" {
+		t.Errorf("content-length 3: %q, %v", body, err)
+	}
+}

@@ -1,12 +1,15 @@
 package wasi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/partite-ai/watigo/wasi/bindings/wasi/io/streams"
@@ -306,4 +309,345 @@ func TestPollTooMany(t *testing.T) {
 		}
 	}()
 	waitReady(context.Background(), ps)
+}
+
+// sizeRecorder records the size of each read asked of it.
+type sizeRecorder struct {
+	r     io.Reader
+	sizes []int
+}
+
+func (s *sizeRecorder) Read(b []byte) (int, error) {
+	s.sizes = append(s.sizes, len(b))
+	return s.r.Read(b)
+}
+
+// An input stream's read returns what's been read already, or starts one
+// read in the background, of what was asked between 4 KiB and 64 KiB, and
+// returns nothing; its pollable is ready when that read ends.
+func TestInputStreamReads(t *testing.T) {
+	ctx := context.Background()
+	rec := &sizeRecorder{r: strings.NewReader(strings.Repeat("x", 100<<10))}
+	s := newReaderStream(rec, nil, plainErr)
+	if b, err := res1(s.Read(ctx, 10)); len(b) != 0 || err != nil {
+		t.Fatalf("the first read = %d bytes, %v; want none yet", len(b), err)
+	}
+	p := s.Subscribe(ctx).Impl()
+	p.Block(ctx)
+	if !p.Ready(ctx) {
+		t.Fatal("the stream isn't ready after Block")
+	}
+	if b, err := res1(s.Read(ctx, 10)); len(b) != 10 || err != nil {
+		t.Fatalf("a read once ready = %d bytes, %v; want 10", len(b), err)
+	}
+	// The rest of the 4 KiB read is returned before more is read.
+	if b, err := res1(s.BlockingRead(ctx, 1<<20)); len(b) != 4096-10 || err != nil {
+		t.Fatalf("a blocking read = %d bytes, %v; want the rest of 4 KiB", len(b), err)
+	}
+	if b, err := res1(s.BlockingRead(ctx, 1<<20)); len(b) != 64<<10 || err != nil {
+		t.Fatalf("a blocking read of 1 MiB = %d bytes, %v; want 64 KiB", len(b), err)
+	}
+	if !slices.Equal(rec.sizes, []int{4096, 64 << 10}) {
+		t.Errorf("reads of %v bytes, want 4 KiB then 64 KiB", rec.sizes)
+	}
+	// A read of 0 returns nothing and reads nothing.
+	if b, err := res1(s.Read(ctx, 0)); len(b) != 0 || err != nil || len(rec.sizes) != 2 {
+		t.Fatalf("read(0) = %d bytes, %v; %d reads", len(b), err, len(rec.sizes))
+	}
+	// Skip and blocking-skip are reads whose bytes are dropped.
+	if n, err := res1(s.BlockingSkip(ctx, 1000)); n != 1000 || err != nil {
+		t.Fatalf("blocking-skip = %d, %v", n, err)
+	}
+	if n, err := res1(s.Skip(ctx, 1<<20)); n != 4096-1000 || err != nil {
+		t.Fatalf("skip = %d, %v; want the rest of the 4 KiB read", n, err)
+	}
+	if n, err := res1(s.Skip(ctx, 1)); n != 0 || err != nil {
+		t.Fatalf("skip of nothing buffered = %d, %v; want 0 and a read started", n, err)
+	}
+	s.Subscribe(ctx).Impl().Block(ctx)
+	total := uint64(0)
+	for {
+		n, err := res1(s.BlockingSkip(ctx, 1<<20))
+		if err != nil {
+			// At the end: closed.
+			if n != 0 || !errors.As(err, new(streams.StreamErrorClosed)) {
+				t.Fatalf("blocking-skip at the end = %d, %v; want closed", n, err)
+			}
+			break
+		}
+		total += n
+	}
+	if want := uint64(100<<10 - 4096 - 64<<10 - 4096); total != want {
+		t.Errorf("skipped %d bytes to the end, want %d", total, want)
+	}
+	reads := len(rec.sizes)
+	if _, err := res1(s.BlockingSkip(ctx, 1)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("blocking-skip after the end gives %v, want closed", err)
+	}
+	if _, err := res1(s.Read(ctx, 1)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("read after the end gives %v, want closed", err)
+	}
+	if len(rec.sizes) != reads {
+		t.Error("the reader was read after its end")
+	}
+	// A closed stream is ready: a read returns at once.
+	if !s.Subscribe(ctx).Impl().Ready(ctx) {
+		t.Error("a stream at its end isn't ready")
+	}
+	s.Drop()
+}
+
+// A reader's error is last-operation-failed, of the stream's kind, and
+// closes the stream; data read before it is returned first.
+func TestInputStreamError(t *testing.T) {
+	ctx := context.Background()
+	broken := errors.New("broken")
+	s := newReaderStream(io.MultiReader(strings.NewReader("ab"), iotest.ErrReader(broken)), nil, fsErr)
+	if b, err := res1(s.BlockingRead(ctx, 10)); string(b) != "ab" || err != nil {
+		t.Fatalf("blocking-read = %q, %v", b, err)
+	}
+	_, err := res1(s.BlockingRead(ctx, 10))
+	var failed streams.StreamErrorLastOperationFailed
+	if !errors.As(err, &failed) {
+		t.Fatalf("a failed read gives %v, want last-operation-failed", err)
+	}
+	if e := failed.Value.Impl().(*ioError); e.err != broken || e.kind != fsErr {
+		t.Errorf("the error is %v of kind %d", e.err, e.kind)
+	}
+	if _, err := res1(s.Read(ctx, 10)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("after a failure, read gives %v, want closed", err)
+	}
+}
+
+// A blocking read ends when the call's context does, trapping with its
+// error; the read carries on, and the next read collects it.
+func TestBlockingReadContext(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	s := newReaderStream(pr, nil, plainErr)
+	ctx, cancel := context.WithCancel(context.Background())
+	go cancel()
+	if p, _ := trapOf(func() { s.BlockingRead(ctx, 10) }).(error); !errors.Is(p, context.Canceled) {
+		t.Fatalf("a blocking read trapped with %v, want context.Canceled", p)
+	}
+	go pw.Write([]byte("late"))
+	if b, err := res1(s.BlockingRead(context.Background(), 10)); string(b) != "late" || err != nil {
+		t.Fatalf("the next read = %q, %v; want what the abandoned read got", b, err)
+	}
+}
+
+// Dropping a stream closes what it reads, if anything.
+func TestInputStreamDropCloses(t *testing.T) {
+	closed := false
+	s := newReaderStream(strings.NewReader(""), closerFunc(func() { closed = true }), plainErr)
+	s.Drop()
+	if !closed {
+		t.Error("dropping the stream didn't close its reader")
+	}
+	closed = false
+	w := &writerStream{w: io.Discard, c: closerFunc(func() { closed = true })}
+	w.Drop()
+	if !closed {
+		t.Error("dropping the output stream didn't close its writer")
+	}
+}
+
+// check-write permits 1 MiB on a writer without a limit, and writes may
+// take that much; write-zeroes too.
+func TestOutputStreamPermits(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	s := &writerStream{w: &buf}
+	if n, err := res1(s.CheckWrite(ctx)); n != maxWrite || err != nil {
+		t.Fatalf("check-write = %d, %v; want 1 MiB", n, err)
+	}
+	if err := res0(s.Write(ctx, make([]byte, maxWrite))); err != nil {
+		t.Fatal(err)
+	}
+	if err := res0(s.WriteZeroes(ctx, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := res0(s.BlockingWriteZeroesAndFlush(ctx, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != maxWrite+3+4096 || bytes.ContainsFunc(buf.Bytes(), func(r rune) bool { return r != 0 }) {
+		t.Errorf("wrote %d bytes", buf.Len())
+	}
+	if err := res0(s.Flush(ctx)); err != nil {
+		t.Errorf("flush of a writer without Flush: %v", err)
+	}
+	if !s.Subscribe(ctx).Impl().Ready(ctx) {
+		t.Error("a writer without a limit isn't ready")
+	}
+	// Under a context that can end, writes run on another goroutine, with
+	// the same result.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := res0(s.BlockingWriteAndFlush(cctx, []byte("x"))); err != nil || buf.Len() != maxWrite+3+4096+1 {
+		t.Errorf("a write under a cancelable context: %v", err)
+	}
+}
+
+// A write that fails or is short closes the stream, under any context.
+func TestOutputStreamErrorUnderContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &writerStream{w: &failingWriter{}, kind: fsErr}
+	err := res0(s.BlockingWriteAndFlush(ctx, []byte("x")))
+	var failed streams.StreamErrorLastOperationFailed
+	if !errors.As(err, &failed) {
+		t.Fatalf("a failed write gives %v", err)
+	}
+	if e := failed.Value.Impl().(*ioError); e.kind != fsErr {
+		t.Errorf("the error's kind is %d", e.kind)
+	}
+	if err := res0(s.BlockingWriteAndFlush(ctx, []byte("x"))); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("after a failure: %v, want closed", err)
+	}
+	if err := res0(s.Flush(ctx)); err != nil {
+		// A writer without Flush has nothing to flush, closed or not.
+		t.Errorf("flush: %v", err)
+	}
+	// A write abandoned in the background that then fails is the next
+	// write's error.
+	w := &gateWriter{gate: make(chan struct{}), started: make(chan struct{})}
+	fw := &writerStream{w: errAfterGate{w}}
+	cctx, ccancel := context.WithCancel(context.Background())
+	go func() {
+		<-w.started
+		ccancel()
+	}()
+	if p := trapOf(func() { fw.Write(cctx, []byte("x")) }); p != context.Canceled {
+		t.Fatalf("the write trapped with %v", p)
+	}
+	close(w.gate)
+	if err := res0(fw.Write(ctx, []byte("y"))); !errors.As(err, new(streams.StreamErrorLastOperationFailed)) {
+		t.Errorf("the write after one that failed in the background gives %v", err)
+	}
+	// And a write waiting for an abandoned one ends with its own context.
+	w = &gateWriter{gate: make(chan struct{}), started: make(chan struct{})}
+	fw = &writerStream{w: w}
+	cctx, ccancel = context.WithCancel(context.Background())
+	go func() {
+		<-w.started
+		ccancel()
+	}()
+	trapOf(func() { fw.Write(cctx, []byte("x")) })
+	if p := trapOf(func() { fw.Write(cctx, []byte("y")) }); p != context.Canceled {
+		t.Errorf("a write waiting for an abandoned one, under an ended context, trapped with %v", p)
+	}
+	close(w.gate)
+}
+
+// errAfterGate fails each write once its gateWriter has let it through.
+type errAfterGate struct{ w *gateWriter }
+
+func (e errAfterGate) Write(b []byte) (int, error) {
+	e.w.Write(b)
+	return 0, errors.New("failed late")
+}
+
+// splice reads only what the destination has room for, then writes it;
+// blocking-splice waits for the source, and for room.
+func TestSplice(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	dst := &writerStream{w: &buf}
+	src := streams.NewInputStream(newReaderStream(strings.NewReader("hello world"), nil, plainErr))
+	// Nothing read yet: splice starts a read and moves nothing.
+	if n, err := res1(dst.Splice(ctx, src, 5)); n != 0 || err != nil {
+		t.Fatalf("splice = %d, %v; want 0 at first", n, err)
+	}
+	src.Impl().Subscribe(ctx).Impl().Block(ctx)
+	if n, err := res1(dst.Splice(ctx, src, 5)); n != 5 || err != nil || buf.String() != "hello" {
+		t.Fatalf("splice = %d, %v, wrote %q", n, err, buf.String())
+	}
+	if n, err := res1(dst.BlockingSplice(ctx, src, 100)); n != 6 || err != nil || buf.String() != "hello world" {
+		t.Fatalf("blocking-splice = %d, %v, wrote %q", n, err, buf.String())
+	}
+	if _, err := res1(dst.BlockingSplice(ctx, src, 100)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Fatalf("blocking-splice at the source's end gives %v, want closed", err)
+	}
+	// A source that isn't a stream of this package's is closed.
+	if _, err := res1(dst.Splice(ctx, streams.InputStream{}, 1)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("splice from no stream gives %v, want closed", err)
+	}
+	// A destination that failed reports it, and reads nothing.
+	failed := &writerStream{w: &failingWriter{}}
+	failed.Write(ctx, []byte("x"))
+	r := strings.NewReader("data")
+	src = streams.NewInputStream(newReaderStream(r, nil, plainErr))
+	if _, err := res1(failed.BlockingSplice(ctx, src, 4)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("splice into a closed stream gives %v, want closed", err)
+	}
+	if r.Len() != 4 {
+		t.Error("splice into a closed stream read its source")
+	}
+	// A write that fails is splice's error.
+	src = streams.NewInputStream(newReaderStream(strings.NewReader("data"), nil, plainErr))
+	if _, err := res1((&writerStream{w: &failingWriter{}}).BlockingSplice(ctx, src, 4)); !errors.As(err, new(streams.StreamErrorLastOperationFailed)) {
+		t.Errorf("splice whose write fails gives %v", err)
+	}
+	// Under a context that can end, what's written is a copy of what was read.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	buf.Reset()
+	src = streams.NewInputStream(newReaderStream(strings.NewReader("copy"), nil, plainErr))
+	if n, err := res1(dst.BlockingSplice(cctx, src, 4)); n != 4 || err != nil || buf.String() != "copy" {
+		t.Errorf("blocking-splice under a cancelable context = %d, %v, wrote %q", n, err, buf.String())
+	}
+}
+
+// blocking-splice into a full body waits for room, then moves only what
+// fits.
+func TestBlockingSpliceWaitsForRoom(t *testing.T) {
+	ctx := context.Background()
+	p := newBodyPipe(-1)
+	p.reading = true
+	p.buf = make([]byte, pipeLimit)
+	dst := &writerStream{w: p, kind: httpErr}
+	r := strings.NewReader("abcdef")
+	src := streams.NewInputStream(newReaderStream(r, nil, plainErr))
+	go func() {
+		got := make([]byte, 3)
+		io.ReadFull(p, got) // room for 3
+	}()
+	n, err := res1(dst.BlockingSplice(ctx, src, 6))
+	if err != nil || n != 3 {
+		t.Fatalf("blocking-splice = %d, %v; want the 3 bytes there is room for", n, err)
+	}
+	if !bytes.HasSuffix(p.buf, []byte("abcdef"[:n])) {
+		t.Errorf("the body ends %q", p.buf[max(len(p.buf)-6, 0):])
+	}
+	// A body whose client is gone fails check-write, and so splice.
+	p.Close()
+	if _, err := res1(dst.BlockingSplice(ctx, src, 1)); !errors.As(err, new(streams.StreamErrorLastOperationFailed)) {
+		t.Errorf("splice into a body whose reader closed gives %v", err)
+	}
+	if _, err := res1(dst.CheckWrite(ctx)); !errors.As(err, new(streams.StreamErrorClosed)) {
+		t.Errorf("check-write after that gives %v, want closed", err)
+	}
+}
+
+// The ready function of an input stream's pollable starts a read if none
+// has, and is closed at once when there's data or an error.
+func TestSourceReadable(t *testing.T) {
+	ctx := context.Background()
+	s := newSource(strings.NewReader("abc"), plainErr)
+	<-s.readable() // starts a read, which ends
+	if b, err := s.take(ctx, 1, false); string(b) != "a" || err != nil {
+		t.Fatalf("take = %q, %v", b, err)
+	}
+	if c := s.readable(); c != closedChan {
+		t.Error("a source with data isn't readable at once")
+	}
+	s.take(ctx, 10, false)
+	<-s.readable() // reads the end
+	if c := s.readable(); !isClosed(c) {
+		t.Error("a source at its end isn't readable")
+	}
+	s.release()
+	if s.bgbuf != nil {
+		t.Error("release kept the buffer")
+	}
 }

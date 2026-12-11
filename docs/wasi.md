@@ -2,13 +2,14 @@
 
 Package `wasi` implements WASI 0.2 in Go, for components run by package
 `component`. It covers wasi:cli, wasi:io, wasi:clocks, wasi:random,
-wasi:filesystem and wasi:http (outgoing requests, and serving incoming ones),
-with a stub for wasi:sockets.
+wasi:filesystem, wasi:http (outgoing requests, and serving incoming ones)
+and wasi:sockets.
 
 Why Go and not wasmtime-wasi: the native blob is `no_std` (see
 [runtime.md](runtime.md)), and wasmtime-wasi needs std, tokio and cap-std.
 Written in Go, WASI's plug-in points are Go's own: a filesystem is an
-`fs.FS`, and HTTP goes through anything with `Do(*http.Request)`.
+`fs.FS`, HTTP goes through anything with `Do(*http.Request)`, and sockets
+through `net.Conn`, `net.Listener` and `net.PacketConn`.
 
 ## Using it
 
@@ -27,6 +28,7 @@ s := watigo.NewStore(e, wasi.WithConfig(wasi.Config{
 		{Path: "/assets", FS: wasi.ImmutableFS{FS: assets}}, // an embed.FS, read-only
 	},
 	HTTPClient: http.DefaultClient,             // nil: every request is denied
+	Network:    wasi.HostNetwork{},             // nil: no sockets; see NewFilteredNetwork
 }))
 defer s.Close()
 inst, err := pre.Instantiate(ctx, s)
@@ -88,9 +90,10 @@ doesn't link.
 | `Stdout`, `Stderr` | `io.Writer`s; one with a `Flush() error` method is flushed when the program flushes | discarded |
 | `Preopens` | `[]Preopen{Path, FS}`: the directories the program may use | no files |
 | `HTTPClient` | an `HTTPDoer` that sends outgoing requests | requests denied |
+| `Network` | the `Network` wasi:sockets reaches: `HostNetwork`, or `NewFilteredNetwork`'s, limiting it | every use denied |
 | `Rand` | the source of wasi:random's bytes, secure and insecure alike | `crypto/rand` |
 | `Now` | the wall clock | `time.Now` |
-| `Limits` | `Files` and `HTTP` limits, per store | defaults below |
+| `Limits` | `Files`, `HTTP` and `Sockets` limits, per store | defaults below |
 
 The rest of the world, as the program sees it:
 
@@ -117,6 +120,8 @@ untouched, even when both came from one `WithConfig` option.
 | `HTTP.MaxOpenFields`: field maps held | `DefaultMaxOpenFields` (1024) | making fields traps |
 | `HTTP.MaxOutgoingRequests`: outgoing-request resources held | `DefaultMaxOutgoingRequests` (64) | the constructor traps |
 | `HTTP.MaxOutgoingResponses`: outgoing-response resources held | `DefaultMaxOutgoingResponses` (16) | the constructor traps |
+| `Sockets.MaxOpen`: TCP and UDP sockets held | `DefaultMaxSockets` (128) | creating a socket, and `accept`, fail with `new-socket-limit` |
+| `Sockets.MaxLookups`: name lookups in flight | `DefaultMaxLookups` (16) | `resolve-addresses` fails with `temporary-resolver-failure` |
 
 For each limit with a default, 0 means the default and a negative value
 means no limit. `MaxFieldsBytes` has no default: 0 is no limit.
@@ -150,6 +155,20 @@ means no limit. `MaxFieldsBytes` has no default: 0 is no limit.
   A `Proxy` sets one response, but a program may build any number, each
   buffering up to 1 MiB of body until it is set; the default bounds that to
   16 MiB.
+- **`Sockets.MaxOpen`** counts sockets of the host process, or sockets that
+  will be once bound or connected: TCP and UDP sockets the program creates,
+  those `accept` returns, and the one connection a listener accepts ahead of
+  the program, from when the listener starts waiting for it. A socket counts
+  until it's closed, which may be after the program drops it: a connection
+  first sends what it had buffered (see [Sockets](#sockets)). A listener at
+  the limit doesn't accept, so `accept` fails with `new-socket-limit`, and
+  connections wait in the OS's queue until there's room. A negative value
+  lets a program use up the process's open files.
+- **`Sockets.MaxLookups`** counts lookups from `resolve-addresses` until the
+  answer arrives, or the program drops the stream and the lookup is
+  cancelled. Each is a goroutine and the resolver's work. IP addresses given
+  as names are parsed, not looked up, and don't count. The error,
+  `temporary-resolver-failure`, tells the program to try again later.
 
 Everything else a program holds through handles (streams, pollables,
 descriptors) is bounded by the store's `watigo.Limits.Handles` (see
@@ -170,8 +189,10 @@ method of the `fs.File`, and fails with `unsupported` on a file without it.
 - **A file's own operations** are the methods `*os.File` has: `io.ReaderAt`
   (or `io.Seeker` and `Read`), `io.WriterAt` (or `io.Seeker` and
   `io.Writer`), `fs.ReadDirFile`, `Syncer`, `Truncater` and `Chtimeser`. A
-  file with only `Read`, or only `io.Writer`, is read or written in order
-  (seeking forward by skipping); going back fails with `invalid-seek`.
+  file with only `Read`, or only `io.Writer`, is read or written in order.
+  A read ahead of the file's position skips to it, and one behind fails
+  with `invalid-seek`; a write anywhere but at the position fails with
+  `invalid-seek`.
 - **A directory's operations on a path inside it:** `OpenAter` (with
   `os.OpenFile`'s flags), `StatAter`, `LstatAter`, `ReadlinkAter`,
   `ChtimesAter`, `MkdirAter`, `RmdirAter`, `UnlinkAter`, `SymlinkAter`,
@@ -238,7 +259,11 @@ Other behaviour worth knowing:
 
 - `metadata-hash` is the device and inode where the filesystem has them;
   otherwise a hash of the program's path to the file, so a renamed file
-  hashes differently. `is-same-object` compares the hashes.
+  hashes differently. `is-same-object` compares the hashes. On Windows,
+  `os.FileInfo` carries no file index, so `RootFS` files hash by path,
+  and two hard links to one file aren't the same object.
+- `RootFS`'s `readlink-at` gives the target slash-separated, as every path
+  the program sees is; on Windows, the host stores it with backslashes.
 - `advise` does nothing. `sync` and `sync-data` both call `Sync`; without
   `Syncer` they succeed on directories and files not opened to write, and
   are `unsupported` otherwise.
@@ -369,10 +394,139 @@ writes the response to `w`:
 
 ## Sockets
 
-wasi:sockets is a stub, so that components importing it link.
-`instance-network` returns a network handle with no methods; creating a TCP
-or UDP socket and resolving a name fail with `not-supported`, so no socket
-ever exists.
+wasi:sockets has TCP and UDP sockets over IPv4 and IPv6, and name lookup,
+with wasmtime's semantics: the same state machines, checks, clamping and
+error codes, unless listed below.
+
+### The network
+
+`Config.Network` is the program's network, a `Network`, with the same model
+as `HTTPClient`: the program reaches what the `Network` does, and a nil one
+denies everything (`access-denied`, and `permanent-resolver-failure` for
+lookups, as wasmtime's denial is). Creating a socket is always allowed, as
+it reaches nothing until it's bound or connected.
+
+```go
+type Network interface {
+	Dial(ctx context.Context, network string, laddr, raddr netip.AddrPort) (net.Conn, error)
+	Listen(ctx context.Context, network string, laddr netip.AddrPort, backlog int) (net.Listener, error)
+	ListenPacket(ctx context.Context, network string, laddr netip.AddrPort) (net.PacketConn, error)
+	LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error)
+}
+```
+
+- **`HostNetwork{}`** is package `net`'s dialers, listeners and resolver,
+  unfiltered: the program reaches whatever the host does. Its UDP sockets
+  can't broadcast (Go's would), as wasmtime's can't: a send to a broadcast
+  address fails with `access-denied`. Another `Network` may be a
+  userspace stack, or a fake for tests.
+- **`network`** is `"tcp4"`, `"tcp6"`, `"udp4"` or `"udp6"`, matching the
+  addresses' family; IPv6 sockets are IPv6 only, as WASI has them.
+- **Errors.** An error with a `network.ErrorCode` in its chain reaches the
+  program as that code, so a `Network` refusing something returns, for
+  example, `fmt.Errorf("policy: %w", network.ErrorCodeAccessDenied)`.
+  Others are classified by their errno, as wasmtime classifies OS errors.
+- **Options** reach a connection, listener or packet connection through
+  `*net.TCPConn`'s optional methods (`SetKeepAliveConfig`,
+  `SetReadBuffer`, `SetWriteBuffer`, `SyscallConn`, `CloseRead`,
+  `CloseWrite`, `SetLinger`), on it or on what it wraps, found through an
+  `Unwrap` method returning a `net.Conn`, `net.Listener` or
+  `net.PacketConn`. One without them still works.
+- **Context.** The context a `Network` gets carries the values of the call
+  that started the operation, not its cancellation: a connect, an accept,
+  a receive or a lookup lives until it ends or the program drops its
+  resource (or the store is closed), not until the call returns.
+
+### Filtering
+
+`NewFilteredNetwork` limits a `Network` to what a `NetworkFilterPolicy`'s
+checks allow:
+
+```go
+cfg.Network, err = wasi.NewFilteredNetwork(wasi.HostNetwork{}, wasi.NetworkFilterPolicy{
+	Connect: wasi.AllowPrefixes(netip.MustParsePrefix("10.0.0.0/8")),
+	Lookup:  func(ctx context.Context, name string) error { return nil },
+})
+```
+
+Each check is asked by what the address means, before the `Network` is,
+and a nil check denies all it checks: a program reaches only what it is
+explicitly given. The `Network` can't be nil: `NewFilteredNetwork` fails
+if it is.
+
+| Check | Asked with | When | Denied |
+|---|---|---|---|
+| `Bind` | the local address | each `Listen`; `Dial` and `ListenPacket` from an address other than the unspecified one with port 0, which is what a client binds to | `access-denied` from `start-listen`, `finish-connect` or UDP `start-bind` |
+| `Connect` | the remote address | each `Dial`; each datagram sent | `access-denied` from `finish-connect` or `send` |
+| `Accept` | the peer's address | each connection accepted; each datagram received | the connection is reset, or the datagram dropped, unseen by the program |
+| `Lookup` | the name, in ASCII (IDNA's form), lower-cased | each `LookupNetIP` | `permanent-resolver-failure` from `resolve-next-address` |
+
+- **Address checks** are `AddrCheck`s,
+  `func(ctx, network string, addr netip.AddrPort) error`: nil allows, an
+  error denies, as that error's `network.ErrorCode` if it has one.
+  `AllowPrefixes(prefixes...)` allows the addresses in some prefixes (any
+  zone ignored), and can be any of the three.
+- **Listening needs `Accept`:** with a nil one, `Listen` is denied, as no
+  connection could be accepted.
+- **Every datagram is checked,** by `Connect` as it is sent and by `Accept`
+  as it is received, including on a UDP stream limited to one remote
+  address, so checks should be cheap.
+- **Lookups reach DNS.** An allowed lookup goes to the host's resolver,
+  and through it to DNS servers the address checks don't cover: a program
+  allowed every lookup can send what it likes in the names it looks up,
+  even with no address allowed.
+- **Multicast and broadcast destinations** reach `Connect` as any other:
+  a check that denies some addresses and allows the rest allows, for
+  example, `224.0.0.251` (mDNS, on the local network).
+- **IP addresses given as names** are returned as they are: neither
+  `Lookup` nor the `Network` sees them. Nor are names too long for DNS
+  (a label over 63 bytes, a name over 253), which fail with
+  `name-unresolvable`.
+- **The listeners and packet connections** it returns wrap the `Network`'s,
+  with `Unwrap` methods, so options still reach the host socket.
+
+### Where it differs from wasmtime
+
+- **Binding is deferred.** Go binds a socket as it listens or connects, so
+  a TCP socket's `start-bind` only checks the address, and `start-listen`
+  or the connect binds it. An address in use, not bindable or denied fails there,
+  and a bound TCP socket's `local-address` is the bound address, with port
+  0 if that's what it was bound to, until it listens or connects.
+- **Options are stored.** A socket's options are kept as set (after
+  wasmtime's checks and clamping), reported as set, and applied to the
+  host socket once there is one; what the OS adjusts (it may double a
+  buffer size) isn't reported. The defaults reported before anything is set
+  are typical ones: keep-alive off, idle 2 h, interval 75 s, count 9, hop
+  limit 64, buffers 64 KiB.
+- **A listener accepts one connection ahead,** as wasmtime's does: its
+  pollable is ready once it has. `listen-backlog-size` is the OS's queue,
+  set again on a listening socket where the OS allows (Linux and the BSDs).
+- **Writes are buffered.** A connection's output stream buffers up to 64
+  KiB, which `check-write` permits, and a goroutine sends it; `flush`
+  doesn't wait for it, `blocking-flush` does. Dropped, a connection still sends what it buffered,
+  for up to 10 s, then closes.
+- **A connected UDP socket is connected in userspace.** `stream` with a
+  remote address filters what's received to that address and sends to it,
+  over the same host socket; the host socket itself stays unconnected, so
+  ICMP errors aren't reported.
+- **Lookups.** A lookup's failure is `name-unresolvable`, or
+  `temporary-resolver-failure` for a DNS error that may pass (a timeout); at
+  most 256 addresses are returned. Names are parsed as wasmtime parses them
+  (as a URL's host): IPv6 addresses, bare or in brackets; IPv4 addresses in
+  any of the URL standard's forms (`127.1`, `0x7f.0.0.1`); domains,
+  percent-decoded, converted to ASCII (IDNA, without Unicode normalization
+  or IDNA's mapping tables) and checked for forbidden characters. An
+  address is returned as it is, without the network. A denied lookup
+  fails from `resolve-next-address`, where wasmtime's fails from
+  `resolve-addresses`.
+
+### Lifetime
+
+A socket's host socket is closed when the program drops it and its streams,
+or when the store is closed. A connect in progress is cancelled when its
+socket is dropped; a connection the listener accepted ahead is closed with
+the listener. A dropped connection with buffered writes is the one thing
+that outlives the store, by at most 10 s, to finish sending.
 
 ## What traps
 
@@ -397,7 +551,9 @@ return:
 - `poll` of no pollables, of a pollable not made by package `wasi`, or that
   must wait on more than 65536 channels (`reflect.Select`'s limit; timers
   and ready pollables don't count);
-- `response-outparam.set` after its `Handle` returned.
+- `response-outparam.set` after its `Handle` returned;
+- UDP `stream` while the socket's previous streams are held; `send` of more
+  datagrams than `check-send` permits (as with `check-write`).
 
 wasi:cli/exit also ends the call with a panic, of an `*ExitError`, which
 `Command.Run` turns into the exit code.
@@ -428,6 +584,13 @@ wasi:cli/exit also ends the call with a panic, of an `*ExitError`, which
   directory may lead anywhere else inside the root.
 - **Outgoing requests end with the call.** A response or body still being
   read when `Run` or `Handle` returns is cancelled.
+- **Sockets don't end with the call.** A listener, a connection, a connect
+  or a lookup lives until the program drops it or the store is closed: a
+  store kept open keeps its sockets. A connection's buffered writes may
+  still be sending, for up to 10 s, after both.
+- **A `Network` and its checks are used from many goroutines,** the
+  program's calls and the background ones that connect, accept, receive and
+  look up names, for every store sharing the `Config`.
 
 ## How it's built
 
@@ -529,16 +692,36 @@ end it.
   `internal/testdata/wasicmd.wasm`); its first argument picks a case. It
   covers the CLI, clocks, randomness and files: `RootFS` (including escapes
   by `..` and by symlink), `ReadOnlyFS`, `ImmutableFS` over a `MapFS`, and a
-  filesystem with only `OpenAt` and a writer.
+  filesystem with only `OpenAt` and a writer. What Rust's std doesn't reach
+  it calls through the `wasip2` crate: `exit-with-code`, `initial-cwd`, the
+  terminal functions, each clock and random function, stream skips, splices
+  and zeroes, the descriptor operations std lacks (`advise`, `sync-data`,
+  `set-times-at`, `link-at`, `symlink-at`, `readlink-at`, `rename-at`,
+  `metadata-hash`, `is-same-object`), and a stream error's
+  `filesystem-error-code`. One case returns failure from `main` rather than
+  exiting.
 - `tools/httpcomp` is a Rust proxy (`internal/testdata/httpproxy.wasm`),
-  routed by path: echo, a body finished before the response is set,
-  trailers, an error-code response, a trap, a response sent while a read of
-  the request body waits, outgoing requests through the proxy to an
-  `httptest` server, header clones against the limits, and streams polled
-  the way async runtimes poll them (stdin with a timer, two responses read
-  in the opposite order they arrive, a request streamed to an upstream that
-  echoes it while the program reads the echo).
-- The Go tests in `wasi/` exercise the limits, descriptor flags, stream
-  edge cases and HTTP checks directly against the implementation types.
+  routed by path: echo, the request's scheme, authority and method, a body
+  finished before the response is set, trailers, `content-length` values,
+  an error-code response, a trap, a body left unfinished (dropped, or cut by
+  a trap), no response at all, an outparam kept and set in a later call, a
+  response sent while a read of the request body waits, outgoing requests
+  through the proxy to an `httptest` server, header clones against the
+  limits, and streams polled the way async runtimes poll them (stdin with a
+  timer, two responses read in the opposite order they arrive, a request
+  streamed to an upstream that echoes it while the program reads the echo).
+- `tools/sockcomp` is a Rust command (`internal/testdata/sockcmd.wasm`)
+  using `std::net` and `wasi:sockets` name lookup: a TCP echo client and
+  server, a UDP exchange before and after connecting, lookups through a
+  fake `Network`, denials, a refused connection, and sockets past
+  `MaxOpen`, over IPv4 and IPv6 loopback.
+- The Go tests in `wasi/` exercise the rest directly against the
+  implementation types: each limit, descriptor flags and path rules, every
+  capability fallback, `RootFS`, `ReadOnlyFS` and `ImmutableFS` for each
+  operation, the errno and io/fs error mapping, stream and poll edge cases,
+  fields, the request URL checks, timeouts, the classification of HTTP
+  client errors, the lifetimes of requests and responses, and the sockets'
+  state machines, the filtered network's checks, option clamping, error mapping and
+  lifetimes, with loopback servers and a fake `Network`.
 
 Building the test components is covered in [development.md](development.md).

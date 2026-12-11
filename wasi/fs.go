@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,6 +271,21 @@ func dirOp[T any](d *descriptor, path string) (T, error) {
 		return zero, types.ErrorCodeUnsupported
 	}
 	return op, nil
+}
+
+// changeOp finds directory d's method T for a change at path. d must have
+// mutate-directory, whether or not its filesystem has the method: a
+// read-only filesystem's directories lack both, and are read-only.
+func changeOp[T any](d *descriptor, path string) (T, error) {
+	if err := d.at(path); err != nil {
+		var zero T
+		return zero, err
+	}
+	if err := d.mutates(); err != nil {
+		var zero T
+		return zero, err
+	}
+	return dirOp[T](d, path)
 }
 
 // fileOp finds file d's method T.
@@ -723,11 +739,8 @@ func (d *descriptor) SetTimes(ctx context.Context, atime, mtime types.NewTimesta
 }
 
 func (d *descriptor) SetTimesAt(ctx context.Context, pf types.PathFlags, path string, atime, mtime types.NewTimestamp) component.Result[struct{}, types.ErrorCode] {
-	c, err := dirOp[ChtimesAter](d, path)
+	c, err := changeOp[ChtimesAter](d, path)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	a, m, err := timesOf(atime, mtime)
@@ -809,7 +822,8 @@ func (d *descriptor) ReadDirectory(ctx context.Context) component.Result[types.D
 	// Read a fresh handle, so each listing starts at the beginning.
 	f := d.file.f
 	if o, ok := As[OpenAter](f); ok {
-		if g, err := o.OpenAt(".", os.O_RDONLY, 0); err == nil && g != f {
+		// g may be f itself, unless its type can't be compared.
+		if g, err := o.OpenAt(".", os.O_RDONLY, 0); err == nil && (!reflect.TypeOf(g).Comparable() || g != f) {
 			defer g.Close()
 			f = g
 		}
@@ -837,11 +851,8 @@ func (s *dirStream) ReadDirectoryEntry(ctx context.Context) component.Result[com
 }
 
 func (d *descriptor) CreateDirectoryAt(ctx context.Context, path string) component.Result[struct{}, types.ErrorCode] {
-	m, err := dirOp[MkdirAter](d, path)
+	m, err := changeOp[MkdirAter](d, path)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if e := lastElem(path); e == "." || e == ".." {
@@ -851,11 +862,8 @@ func (d *descriptor) CreateDirectoryAt(ctx context.Context, path string) compone
 }
 
 func (d *descriptor) RemoveDirectoryAt(ctx context.Context, path string) component.Result[struct{}, types.ErrorCode] {
-	r, err := dirOp[RmdirAter](d, path)
+	r, err := changeOp[RmdirAter](d, path)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if err := d.entryAt(path); err != nil {
@@ -865,11 +873,8 @@ func (d *descriptor) RemoveDirectoryAt(ctx context.Context, path string) compone
 }
 
 func (d *descriptor) UnlinkFileAt(ctx context.Context, path string) component.Result[struct{}, types.ErrorCode] {
-	u, err := dirOp[UnlinkAter](d, path)
+	u, err := changeOp[UnlinkAter](d, path)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if err := d.entryAt(path); err != nil {
@@ -891,11 +896,8 @@ func (d *descriptor) ReadlinkAt(ctx context.Context, path string) component.Resu
 }
 
 func (d *descriptor) SymlinkAt(ctx context.Context, target, path string) component.Result[struct{}, types.ErrorCode] {
-	s, err := dirOp[SymlinkAter](d, path)
+	s, err := changeOp[SymlinkAter](d, path)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if e := lastElem(path); e == "." || e == ".." {
@@ -920,11 +922,8 @@ func linkDestination(o types.Descriptor, path string) (fs.File, error) {
 }
 
 func (d *descriptor) LinkAt(ctx context.Context, pf types.PathFlags, oldPath string, newDir types.Descriptor, newPath string) component.Result[struct{}, types.ErrorCode] {
-	l, err := dirOp[LinkAter](d, oldPath)
+	l, err := changeOp[LinkAter](d, oldPath)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if err := d.entryAt(oldPath); err != nil {
@@ -938,11 +937,8 @@ func (d *descriptor) LinkAt(ctx context.Context, pf types.PathFlags, oldPath str
 }
 
 func (d *descriptor) RenameAt(ctx context.Context, oldPath string, newDir types.Descriptor, newPath string) component.Result[struct{}, types.ErrorCode] {
-	r, err := dirOp[RenameAter](d, oldPath)
+	r, err := changeOp[RenameAter](d, oldPath)
 	if err != nil {
-		return fsResult(err)
-	}
-	if err := d.mutates(); err != nil {
 		return fsResult(err)
 	}
 	if err := d.entryAt(oldPath); err != nil {

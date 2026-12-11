@@ -10,8 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -337,5 +339,131 @@ func TestCommandWithoutWASI(t *testing.T) {
 	}
 	if _, err := c.cmd.Run(context.Background(), inst); err == nil || !strings.Contains(err.Error(), "no WASI") {
 		t.Fatalf("a command without WASI: %v, want a trap", err)
+	}
+}
+
+// countingRand is a random source of the bytes 0, 1, 2, …
+type countingRand struct{ next byte }
+
+func (c *countingRand) Read(b []byte) (int, error) {
+	for i := range b {
+		b[i] = c.next
+		c.next++
+	}
+	return len(b), nil
+}
+
+// What Rust's std doesn't reach, through the wasip2 crate: the command's
+// exit code, initial-cwd and terminals, the clocks and wasi:random
+// directly, and streams' skip and splice.
+func TestCommandDirect(t *testing.T) {
+	c := newCmdTest(t)
+	// exit-with-code passes its code through; a run that returns failure
+	// is 1.
+	for _, code := range []int{0, 7, 255} {
+		if r := c.run(t, wasi.Config{}, "exit-code", strconv.Itoa(code)); r.code != code || r.err != nil {
+			t.Errorf("exit-with-code %d: code %d, err %v", code, r.code, r.err)
+		}
+	}
+	if r := c.run(t, wasi.Config{}, "main-fail"); r.code != 1 || r.err != nil || r.stderr != "failing\n" {
+		t.Errorf("main returning failure: code %d, err %v, stderr %q", r.code, r.err, r.stderr)
+	}
+	if out := c.ok(t, wasi.Config{Cwd: "/data"}, "cli"); out != "cwd=Some(\"/data\") terminals=false,false,false\n" {
+		t.Errorf("cli: %q", out)
+	}
+	if out := c.ok(t, wasi.Config{}, "cli"); out != "cwd=None terminals=false,false,false\n" {
+		t.Errorf("cli without Cwd: %q", out)
+	}
+	at := time.Unix(2e9, 123)
+	if out := c.ok(t, wasi.Config{Now: func() time.Time { return at }}, "clocks"); out != "1 0.1 true 2000000000000000123\n" {
+		t.Errorf("clocks: %q", out)
+	}
+	// Each random function reads Config.Rand, little-endian for numbers:
+	// insecure-seed first, then the rest in order.
+	if out := c.ok(t, wasi.Config{Rand: &countingRand{}}, "random-raw"); out != "101112 1a19181716151413 1b1c 24232221201f1e1d 706050403020100 f0e0d0c0b0a0908\n" {
+		t.Errorf("random-raw: %q", out)
+	}
+	if out := c.ok(t, wasi.Config{}, "random-bytes", strconv.Itoa(64<<20)); out != strconv.Itoa(64<<20)+"\n" {
+		t.Errorf("64 MiB of random bytes: %q", out)
+	}
+	r := c.run(t, wasi.Config{}, "random-bytes", strconv.Itoa(64<<20+1))
+	var trap *watigo.Trap
+	if !errors.As(r.err, &trap) || !strings.Contains(r.err.Error(), "more than") {
+		t.Errorf("64 MiB + 1 of random bytes: code %d, err %v", r.code, r.err)
+	}
+	if out := c.ok(t, wasi.Config{Stdin: strings.NewReader("skip:hello world")}, "splice", "5"); out != "hello world\x00\x00\x00" {
+		t.Errorf("splice: %q", out)
+	}
+}
+
+// Filesystem operations Rust's std doesn't reach, on a host directory.
+func TestFilesDirect(t *testing.T) {
+	c := newCmdTest(t)
+	dir := t.TempDir()
+	root := openRoot(t, dir)
+	out := c.ok(t, wasi.Config{Preopens: []wasi.Preopen{{Path: "/data", FS: wasi.RootFS(root)}}}, "fsops")
+	symlink := `symlink "f" SymbolicLink RegularFile loop`
+	list := "c:RegularFile,f:RegularFile,h:RegularFile,l:SymbolicLink,sub:Directory"
+	if lines := strings.Split(out, "\n"); len(lines) > 4 && !strings.HasPrefix(lines[4], `symlink "`) && runtime.GOOS == "windows" {
+		symlink, list = lines[4], "c:RegularFile,f:RegularFile,h:RegularFile,sub:Directory" // no symlinks here
+	}
+	// Windows' FileInfo has no file index, so a hard link's hash is its
+	// path's, which differs from the file's.
+	link := "link true true ([104, 101, 108, 108, 111], true)"
+	if runtime.GOOS == "windows" {
+		link = "link false false ([104, 101, 108, 108, 111], true)"
+	}
+	want := strings.Join([]string{
+		"file true true 5",
+		"times 1000000000 1000000000",
+		link,
+		"rename no-entry Ok(5)",
+		symlink,
+		`streams 3 "llo"`,
+		"list " + list,
+		"errors exist not-directory is-directory not-permitted",
+		"left true",
+		"",
+	}, "\n")
+	if out != want {
+		t.Errorf("fsops:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+// failingFS is a directory whose files fail to read with EIO.
+type failingFS struct{}
+
+func (failingFS) Open(name string) (fs.File, error) { return failingFS{}, nil }
+func (failingFS) Stat() (fs.FileInfo, error)        { return dirInfo{}, nil }
+func (failingFS) Read([]byte) (int, error)          { return 0, io.EOF }
+func (failingFS) Close() error                      { return nil }
+func (failingFS) OpenAt(string, int, fs.FileMode) (fs.File, error) {
+	return failingFile{}, nil
+}
+
+type failingFile struct{ fileInfo }
+
+func (f failingFile) Stat() (fs.FileInfo, error) { return f.fileInfo, nil }
+func (failingFile) Read([]byte) (int, error)     { return 0, syscall.EIO }
+func (failingFile) Close() error                 { return nil }
+
+// A file that fails to read reaches the program as a stream error, whose
+// filesystem-error-code is the errno's.
+func TestFilesStreamError(t *testing.T) {
+	c := newCmdTest(t)
+	out := c.ok(t, wasi.Config{Preopens: []wasi.Preopen{{Path: "/data", FS: failingFS{}}}}, "stream-error", "f")
+	if want := `Some("io") ` + syscall.EIO.Error() + "\n"; out != want {
+		t.Errorf("stream-error: %q, want %q", out, want)
+	}
+}
+
+// NewCommand needs wasi:cli/run, and NewProxy wasi:http/incoming-handler.
+func TestWrongWorld(t *testing.T) {
+	c, p := newCmdTest(t), newProxyTest(t)
+	if _, err := wasi.NewCommand(p.pre); err == nil {
+		t.Error("NewCommand of a proxy succeeded")
+	}
+	if _, err := wasi.NewProxy(c.pre); err == nil {
+		t.Error("NewProxy of a command succeeded")
 	}
 }

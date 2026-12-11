@@ -64,7 +64,13 @@ func (d *rootDir) OpenAt(name string, flag int, perm fs.FileMode) (fs.File, erro
 
 func (d *rootDir) StatAt(name string) (fs.FileInfo, error)  { return d.root.Stat(d.join(name)) }
 func (d *rootDir) LstatAt(name string) (fs.FileInfo, error) { return d.root.Lstat(d.join(name)) }
-func (d *rootDir) ReadlinkAt(name string) (string, error)   { return d.root.Readlink(d.join(name)) }
+
+// ReadlinkAt gives the target slash-separated, as the program's paths are:
+// on Windows, the host stores it with backslashes.
+func (d *rootDir) ReadlinkAt(name string) (string, error) {
+	target, err := d.root.Readlink(d.join(name))
+	return filepath.ToSlash(target), err
+}
 
 func (d *rootDir) ChtimesAt(name string, atime, mtime time.Time) error {
 	return d.root.Chtimes(d.join(name), atime, mtime)
@@ -149,6 +155,11 @@ func (r readOnlyFS) Open(name string) (fs.File, error) {
 	}
 	return &readOnlyFile{sequentialIfNeeded(f)}, nil
 }
+
+// ReadLink and Lstat are fsys's, so that a plain fs.FS's symlinks are
+// seen through r, as through fsys (fs.ReadLinkFS).
+func (r readOnlyFS) ReadLink(name string) (string, error)   { return fs.ReadLink(r.fsys, name) }
+func (r readOnlyFS) Lstat(name string) (fs.FileInfo, error) { return fs.Lstat(r.fsys, name) }
 
 // readOnlyFile is a file of a ReadOnlyFS. The file it wraps can be read
 // at an offset, if need be as a sequentialFile. It has no Unwrap: the file it

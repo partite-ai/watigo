@@ -634,7 +634,10 @@ func (r *outgoingRequest) httpRequest(ctx context.Context) (*http.Request, error
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, u.String(), nil)
 	if err != nil {
-		return nil, httptypes.ErrorCodeHTTPRequestMethodInvalid{}
+		// set-method took only a token, so the URL is what's invalid: an
+		// authority that isn't a host, such as one with a port that isn't
+		// a number.
+		return nil, httptypes.ErrorCodeHTTPRequestURIInvalid{}
 	}
 	if req.URL.Scheme != u.Scheme || req.URL.Host != u.Host {
 		// The parts set apart must not read differently put together.

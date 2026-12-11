@@ -24,7 +24,7 @@ only to rebuild those.
 | `internal/gentest` | witgen's bindings for the test components, and tests of them |
 | `examples/` | Example programs; `examples/plugin` is the component they run, with its Rust source in `examples/plugin/guest` |
 | `bench/` | Benchmarks against stock wasmtime: a separate Go module |
-| `tools/` | Rust sources of the test components (`testcomp`, `rescomp`, `worldcomp`, `wasicomp`, `httpcomp`) and `refcompile` |
+| `tools/` | Rust sources of the test components (`testcomp`, `rescomp`, `worldcomp`, `wasicomp`, `httpcomp`, `sockcomp`) and `refcompile` |
 | `blob/` | The Rust crate built into the blob: `src/`, the stand-in `std` (`std/`), the wasmtime patches (`patches/`), and the build scripts |
 | `docs/` | These documents |
 | `.github/workflows` | CI (below) |
@@ -302,6 +302,7 @@ that builds it and writes it to `internal/testdata`:
 | `tools/worldcomp/build.sh` | `worldguest.wasm` | World-level imports and exports |
 | `tools/wasicomp/build.sh` | `wasicmd.wasm` | A `wasi:cli/command` |
 | `tools/httpcomp/build.sh` | `httpproxy.wasm` | A `wasi:http/proxy` (built with `--offline`: fetch its crates first) |
+| `tools/sockcomp/build.sh` | `sockcmd.wasm` | A `wasi:cli/command` using `wasi:sockets` (built with `--offline`) |
 
 `examples/plugin/guest/build.sh` builds the examples' component,
 `examples/plugin/plugin.wasm`.
@@ -323,7 +324,7 @@ machine of their architecture, and for signal-based traps.
   blob's build id. `TestPrecompileMatchesNative` checks that the blob's
   compiler makes the same bytes.
 - **The test components' artifacts** (`guest`, `resguest`, `worldguest`,
-  `wasicmd`, `httpproxy`) are compiled by the blob itself, in
+  `wasicmd`, `httpproxy`, `sockcmd`) are compiled by the blob itself, in
   `TestWriteArtifacts`.
 
 To regenerate everything, after rebuilding the blobs:

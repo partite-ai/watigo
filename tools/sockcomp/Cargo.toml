@@ -1,0 +1,19 @@
+[package]
+name = "sockcomp"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+# The wasi:sockets test command for wasi/: build with build.sh.
+
+[[bin]]
+name = "sockcomp"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+debug = false
+strip = true
+
+[workspace]

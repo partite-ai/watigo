@@ -337,8 +337,15 @@ func readAsSkip(r component.Result[[]uint8, streams.StreamError]) component.Resu
 	return resultOf(uint64(len(r.Ok)), r.Err, !r.IsErr)
 }
 
+// Subscribe's pollable is ready when a read would return something: at
+// once if the stream is closed (as a socket's shut down for receiving is).
 func (s *readerStream) Subscribe(ctx context.Context) poll.Pollable {
-	return poll.NewPollable(&pollable{ready: s.src.readable})
+	return poll.NewPollable(&pollable{ready: func() <-chan struct{} {
+		if s.closed {
+			return closedChan
+		}
+		return s.src.readable()
+	}})
 }
 
 // writerStream is an output stream writing w. Dropping it closes c, if
@@ -483,7 +490,7 @@ func (s *writerStream) BlockingWriteAndFlush(ctx context.Context, b []uint8) com
 	if r := s.write(ctx, b); r.IsErr {
 		return r
 	}
-	return s.Flush(ctx)
+	return s.BlockingFlush(ctx)
 }
 
 func (s *writerStream) Flush(ctx context.Context) component.Result[struct{}, streams.StreamError] {
@@ -494,7 +501,17 @@ func (s *writerStream) Flush(ctx context.Context) component.Result[struct{}, str
 	return s.do(ctx, f.Flush)
 }
 
+// blockingFlusher is a writer whose Flush doesn't wait for what it
+// buffers to be written, as a connection's doesn't, and blockingFlush
+// does.
+type blockingFlusher interface {
+	blockingFlush() error
+}
+
 func (s *writerStream) BlockingFlush(ctx context.Context) component.Result[struct{}, streams.StreamError] {
+	if f, ok := s.w.(blockingFlusher); ok {
+		return s.do(ctx, f.blockingFlush)
+	}
 	return s.Flush(ctx)
 }
 

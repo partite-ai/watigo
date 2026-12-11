@@ -15,6 +15,15 @@
 //!   drops the body, and responds "peeked".
 //! - /clone: clones the request's headers, appends x-size bytes to the
 //!   clone, and responds "grown".
+//! - /info: responds with the request's scheme, authority and method.
+//! - /content-length: responds "hello" with a content-length header of each
+//!   value in x-cl (comma-separated).
+//! - /unfinished: sets the response, writes "partial", and drops the body
+//!   without finishing it.
+//! - /unfinished-trap: sets the response, writes "partial", and panics.
+//! - /no-response: returns without setting the response.
+//! - /keep: keeps the response-outparam and returns without setting it;
+//!   /set-kept, in a later call, sets the one kept.
 //!
 //! These use streams without blocking, as async runtimes do:
 //!
@@ -40,6 +49,10 @@ use wasi::io::poll::{self, Pollable};
 use wasi::io::streams::{InputStream, OutputStream, StreamError};
 
 struct Component;
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Option<ResponseOutparam>> = const { std::cell::RefCell::new(None) };
+}
 
 fn read_all(s: &InputStream) -> Vec<u8> {
     let mut out = Vec::new();
@@ -321,6 +334,45 @@ impl Guest for Component {
             "/poll-stdin" => respond(out, 200, &[], poll_stdin().as_bytes()),
             "/two" => respond(out, 200, &[], two(&req).as_bytes()),
             "/duplex" => respond(out, 200, &[], &duplex(&req)),
+            "/info" => {
+                let info = format!("{:?} {:?} {}", req.scheme(), req.authority(), method_name(&req.method()));
+                respond(out, 200, &[], info.as_bytes());
+            }
+            "/content-length" => {
+                let cl = header(&req.headers(), "x-cl").unwrap_or_default();
+                let h = Fields::new();
+                for v in cl.split(',') {
+                    h.append("content-length", v.as_bytes()).unwrap();
+                }
+                let resp = OutgoingResponse::new(h);
+                let b = resp.body().unwrap();
+                ResponseOutparam::set(out, Ok(resp));
+                {
+                    let s = b.write().unwrap();
+                    write_all(&s, b"hello");
+                }
+                OutgoingBody::finish(b, None).unwrap();
+            }
+            "/unfinished" | "/unfinished-trap" => {
+                let resp = OutgoingResponse::new(Fields::new());
+                let b = resp.body().unwrap();
+                ResponseOutparam::set(out, Ok(resp));
+                {
+                    let s = b.write().unwrap();
+                    write_all(&s, b"partial");
+                }
+                if route == "/unfinished-trap" {
+                    panic!("trap while writing the body");
+                }
+                drop(b);
+            }
+            "/no-response" => drop(out),
+            "/keep" => KEPT.with(|k| *k.borrow_mut() = Some(out)),
+            "/set-kept" => {
+                let kept = KEPT.with(|k| k.borrow_mut().take()).expect("nothing kept");
+                ResponseOutparam::set(kept, Ok(OutgoingResponse::new(Fields::new())));
+                respond(out, 200, &[], b"set");
+            }
             "/fail" => ResponseOutparam::set(out, Err(ErrorCode::InternalError(Some("boom".into())))),
             "/trap" => panic!("trap requested"),
             _ => respond(out, 404, &[], b"no such route"),
