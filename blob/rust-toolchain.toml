@@ -1,0 +1,6 @@
+# The toolchain the blob is built with: rustup uses (and installs) it for any
+# cargo or rustc run in blob/. Part of the blob's build id (build_id.rs).
+[toolchain]
+channel = "1.97.1"
+components = ["rust-src", "llvm-tools"]
+profile = "minimal"

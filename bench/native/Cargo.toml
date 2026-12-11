@@ -1,0 +1,33 @@
+[package]
+name = "native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Benchmarks the bench/SCENARIOS.md scenarios on stock wasmtime"
+
+# Standalone: not part of any enclosing Cargo workspace.
+[workspace]
+
+# Built twice (bench/run.sh):
+#   default (stock):        Native, wasmtime as `cargo add wasmtime` gives it:
+#                           default features (component-model-async among
+#                           them) and `Config::new()`.
+#   --no-default-features:  NativeWatigoConfig, watigo's features and engine
+#                           configuration, so Watigo minus this is Go's cost.
+[features]
+default = ["stock"]
+stock = ["wasmtime/default", "wasmtime-wasi/default", "wasmtime-wasi-http/default"]
+
+[dependencies]
+# watigo's feature set: the blob builds wasmtime with runtime, cranelift,
+# component-model, gc and gc-drc. "async" is for wasmtime-wasi-http's API;
+# it doesn't slow down synchronous calls. The `stock` feature (on by
+# default) turns every default feature back on.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "gc", "gc-drc", "std", "async"] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "default-send-request"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+hyper = "1"
+http-body-util = "0.1"
+bytes = "1"
+regex = "1"

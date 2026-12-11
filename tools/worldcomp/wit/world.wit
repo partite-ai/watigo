@@ -1,0 +1,41 @@
+package watigo:worlds;
+
+/// A resource the guest implements.
+interface things {
+  resource thing {
+    constructor(name: string);
+    name: func() -> string;
+    rename: func(name: string);
+  }
+}
+
+/// Makes things: a resource exported by another interface.
+interface factory {
+  use things.{thing};
+  make: func(name: string) -> thing;
+  make-many: func(names: list<string>) -> list<thing>;
+  name-of: func(t: borrow<thing>) -> string;
+}
+
+/// Functions and types declared in the world itself, and an inline
+/// interface.
+world worldguest {
+  record pair { a: u32, b: string }
+  enum mood { happy, sad, bored }
+  variant shape { dot, line(u32) }
+
+  /// Implemented by the host: returns p with a doubled and b shouted.
+  import shout: func(p: pair) -> pair;
+  import feel: func(m: mood) -> mood;
+
+  /// Calls shout twice.
+  export twice: func(p: pair) -> pair;
+  /// Calls feel(m) and returns what it returned.
+  export ask: func(m: mood) -> mood;
+  export measure: func(s: shape) -> u32;
+  export things;
+  export factory;
+  export counters: interface {
+    next: func() -> u32;
+  }
+}

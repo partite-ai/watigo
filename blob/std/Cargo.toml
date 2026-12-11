@@ -1,0 +1,13 @@
+[package]
+name = "watigo-blob-std"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+# The `std` that blob/vendor's wasmtime, wasmtime-environ and
+# wasmtime-cranelift build against: each depends on this crate under the name
+# `std` (blob/patches/wasmtime-51-no-std-compiler.patch). See src/lib.rs.
+
+[dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }

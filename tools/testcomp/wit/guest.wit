@@ -1,0 +1,57 @@
+package watigo:test;
+
+/// Implemented by the host (Go).
+interface host {
+  record point { x: s32, y: s32 }
+  log: func(msg: string);
+  scale: func(p: point, k: s32) -> point;
+  add-one: func(x: u32) -> u32;
+
+  // Round trips: the guest's api.echo* call these with their arguments and
+  // return the results.
+  flags wide { w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, w18, w19, w20, w21, w22, w23, w24, w25, w26, w27, w28, w29, w30, w31 }
+  variant mixed { a(f32), b(s64), c(string), d }
+  record everything {
+    a: bool, b: s8, c: u8, d: s16, e: u16, f: s32, g: u32, h: s64, i: u64,
+    j: f32, k: f64, l: char, m: string, n: list<point>, o: list<string>,
+    p: option<point>, q: result<_, string>, r: wide, s: tuple<u8, string>,
+    t: mixed, u: list<list<s16>>,
+  }
+  echo: func(v: everything) -> everything;
+  echo-mixed: func(m: mixed, n: option<f32>) -> tuple<mixed, option<f32>>;
+  echo-scalars: func(a: bool, b: s8, c: u16, d: s64, e: f32, f: f64, g: char) -> tuple<bool, s8, u16, s64, f32, f64, char>;
+  /// Returns the strings' total length.
+  take-strings: func(s: list<string>) -> u64;
+}
+
+/// Exported by the guest.
+interface api {
+  use host.{point, everything, mixed};
+  echo: func(v: everything) -> everything;
+  echo-mixed: func(m: mixed, n: option<f32>) -> tuple<mixed, option<f32>>;
+  echo-scalars: func(a: bool, b: s8, c: u16, d: s64, e: f32, f: f64, g: char) -> tuple<bool, s8, u16, s64, f32, f64, char>;
+  /// Passes host.take-strings n references to one string of size bytes.
+  alias-in: func(n: u32, size: u32) -> u64;
+  /// Returns n references to one string of size bytes. Its post-return
+  /// would free the string n times: only for calls the host rejects.
+  alias-out: func(n: u32, size: u32) -> list<string>;
+  add: func(a: u32, b: u32) -> u32;
+  greet: func(name: string) -> string;
+  sum: func(xs: list<u32>) -> u64;
+  echo-bytes: func(b: list<u8>) -> list<u8>;
+  /// Calls host.add-one n times; returns the final value.
+  call-add-one: func(n: u32) -> u32;
+  /// Calls host.log n times with msg.
+  call-log: func(msg: string, n: u32);
+  /// Calls host.scale(p, k).
+  transform: func(p: point, k: s32) -> point;
+  enum color { red, green, blue }
+  variant shape { circle(f64), square(f64), none }
+  flags perms { read, write, exec }
+  describe: func(c: color, s: shape, p: perms, o: option<string>) -> result<string, u32>;
+}
+
+world guest {
+  import host;
+  export api;
+}

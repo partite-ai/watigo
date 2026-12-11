@@ -1,0 +1,92 @@
+diff -ruN a/wasmtime/Cargo.toml b/wasmtime/Cargo.toml
+--- a/wasmtime/Cargo.toml
++++ b/wasmtime/Cargo.toml
+@@ -87,6 +87,7 @@
+ ]
+ custom-fiber = ["wasmtime-fiber?/custom"]
+ custom-native-signals = []
++custom-parallel = []
+ custom-sync-primitives = []
+ custom-virtual-memory = []
+ debug = [
+diff -ruN a/wasmtime/src/engine.rs b/wasmtime/src/engine.rs
+--- a/wasmtime/src/engine.rs
++++ b/wasmtime/src/engine.rs
+@@ -224,6 +224,13 @@
+                     .into_iter()
+                     .collect::<Result<Vec<B>, E>>();
+             }
++            #[cfg(all(feature = "custom-parallel", not(feature = "parallel-compilation")))]
++            {
++                // In order, then the first error, as above.
++                return custom_parallel::map(input, f)
++                    .into_iter()
++                    .collect::<Result<Vec<B>, E>>();
++            }
+         }
+ 
+         // In case the parallel-compilation feature is disabled or the parallel_compilation config
+@@ -260,6 +267,12 @@
+                     .into_iter()
+                     .collect::<Result<(), E>>();
+             }
++            #[cfg(all(feature = "custom-parallel", not(feature = "parallel-compilation")))]
++            {
++                return custom_parallel::map(input.iter_mut().collect(), |a| f(a))
++                    .into_iter()
++                    .collect::<Result<(), E>>();
++            }
+         }
+ 
+         // In case the parallel-compilation feature is disabled or the
+@@ -1092,5 +1105,50 @@
+     /// strong references (the [`Engine`] type itself) no longer exist.
+     pub fn upgrade(&self) -> Option<Engine> {
+         alloc::sync::Weak::upgrade(&self.inner).map(|inner| Engine { inner })
++    }
++}
++
++/// Parallel compilation with threads the embedder provides, for `no_std`
++/// embedders that have no rayon (`custom-parallel`).
++#[cfg(all(feature = "custom-parallel", not(feature = "parallel-compilation")))]
++mod custom_parallel {
++    use alloc::vec::Vec;
++    use core::cell::UnsafeCell;
++
++    unsafe extern "C" {
++        /// Calls `work(ctx, i)` exactly once for each `i` in `0..n`, from any
++        /// threads, and returns once every call has returned.
++        fn wasmtime_parallel_run(n: usize, ctx: *mut u8, work: unsafe extern "C" fn(*mut u8, usize));
++    }
++
++    struct Job<'a, A, B, F> {
++        inputs: &'a [UnsafeCell<Option<A>>],
++        outputs: &'a [UnsafeCell<Option<B>>],
++        f: &'a F,
++    }
++
++    /// Runs job `ctx`'s function on input `i`.
++    ///
++    /// # Safety
++    ///
++    /// `ctx` is a `Job<A, B, F>`, and no other call gets index `i`.
++    unsafe extern "C" fn work<A, B, F: Fn(A) -> B>(ctx: *mut u8, i: usize) {
++        let job = unsafe { &*(ctx as *const Job<'_, A, B, F>) };
++        // SAFETY: only this call touches slot `i`.
++        let a = unsafe { (*job.inputs[i].get()).take().unwrap() };
++        let b = (job.f)(a);
++        unsafe { *job.outputs[i].get() = Some(b) };
++    }
++
++    /// `input` mapped with `f`, in order. The bounds are rayon's: inputs and
++    /// outputs move between threads, and the threads share `f`.
++    pub(super) fn map<A: Send, B: Send, F: Fn(A) -> B + Sync>(input: Vec<A>, f: F) -> Vec<B> {
++        let inputs: Vec<_> = input.into_iter().map(|a| UnsafeCell::new(Some(a))).collect();
++        let outputs: Vec<_> = inputs.iter().map(|_| UnsafeCell::new(None)).collect();
++        let job = Job { inputs: &inputs, outputs: &outputs, f: &f };
++        // SAFETY: `work::<A, B, F>` matches `job`, and the embedder gives
++        // each index to one call and returns after all of them.
++        unsafe { wasmtime_parallel_run(inputs.len(), &job as *const _ as *mut u8, work::<A, B, F>) };
++        outputs.into_iter().map(|b| b.into_inner().unwrap()).collect()
+     }
+ }

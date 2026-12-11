@@ -1,0 +1,428 @@
+--- a/wasmtime/src/runtime/component/func.rs
++++ b/wasmtime/src/runtime/component/func.rs
+@@ -366,6 +366,7 @@
+         let result = unsafe {
+             self.call_raw(
+                 store.as_context_mut(),
++                None,
+                 |cx, ty, dst: &mut MaybeUninit<[MaybeUninit<ValRaw>; MAX_FLAT_PARAMS]>| {
+                     // SAFETY: it's safe to assume that
+                     // `MaybeUninit<array-of-maybe-uninit>` is initialized because
+@@ -389,6 +390,57 @@
+             store.0.set_trapped();
+         }
+ 
++        result
++    }
++
++    /// Calls this function with lowering and lifting done by the embedder.
++    ///
++    /// For embedders that bring their own value representation, such as
++    /// bindings for other languages, which can use neither Rust generics
++    /// (`TypedFunc`) nor `Val`. `lower` writes the parameters, described by
++    /// the given tuple type, as flat values (or, when they don't fit, stores
++    /// them in memory it allocates and writes the pointer to slot 0); `lift`
++    /// reads the results from flat values or memory the same way.
++    ///
++    /// # Safety
++    ///
++    /// `lower` must initialize the flat values the core function expects for
++    /// the parameter type, exactly as the canonical ABI specifies.
++    ///
++    /// With `defer`, the post-return call is stored there instead of run, so
++    /// the embedder can copy the results out of the instance's memory first.
++    /// It must then be run with [`PostReturn::finish`] before the store is
++    /// used for anything else.
++    #[doc(hidden)]
++    pub unsafe fn call_raw_dynamic<T: 'static>(
++        &self,
++        mut store: impl AsContextMut<Data = T>,
++        defer: Option<&mut Option<PostReturn>>,
++        lower: impl FnOnce(
++            &mut LowerContext<'_, T>,
++            InterfaceType,
++            &mut [MaybeUninit<ValRaw>; MAX_FLAT_PARAMS],
++        ) -> Result<()>,
++        lift: impl FnOnce(&mut LiftContext<'_>, InterfaceType, &[ValRaw; MAX_FLAT_RESULTS]) -> Result<()>,
++    ) -> Result<()> {
++        let mut store = store.as_context_mut();
++        store.0.validate_sync_call()?;
++        if self.is_async(store.0) {
++            bail!("cannot synchronously call an async function");
++        }
++        let result = unsafe {
++            self.call_raw(
++                store.as_context_mut(),
++                defer,
++                |cx, ty, dst: &mut MaybeUninit<[MaybeUninit<ValRaw>; MAX_FLAT_PARAMS]>| {
++                    lower(cx, ty, dst.assume_init_mut())
++                },
++                lift,
++            )
++        };
++        if result.is_err() {
++            store.0.set_trapped();
++        }
+         result
+     }
+ 
+@@ -446,6 +498,7 @@
+     unsafe fn call_raw<T, Return, LowerParams, LowerReturn>(
+         &self,
+         mut store: StoreContextMut<'_, T>,
++        defer: Option<&mut Option<PostReturn>>,
+         lower: impl FnOnce(
+             &mut LowerContext<'_, T>,
+             InterfaceType,
+@@ -547,6 +600,10 @@
+             1 => ret_slice[0],
+             _ => unreachable!(),
+         };
++        if let Some(d) = defer {
++            *d = Some(PostReturn { func: post_return, arg: post_return_arg, flags });
++            return Ok(val);
++        }
+ 
+         // SAFETY: `post_return` and `flags` were resolved from this function's
+         // own canonical options above, and `store` is the store this call is
+@@ -700,6 +757,31 @@
+         let mut cx = LiftContext::new(store, options, instance)?;
+         let ty = InterfaceType::Tuple(cx.types[ty].results);
+         lift(&mut cx, ty)
++    }
++}
++
++/// A post-return call deferred by [`Func::call_raw_dynamic`].
++#[doc(hidden)]
++pub struct PostReturn {
++    func: Option<NonNull<VMFuncRef>>,
++    arg: ValRaw,
++    flags: InstanceFlags,
++}
++
++impl PostReturn {
++    /// Runs the post-return call and ends the call it belongs to.
++    ///
++    /// # Safety
++    ///
++    /// `store` must be the store of the call that deferred it.
++    pub unsafe fn finish(self, mut store: impl AsContextMut) -> Result<()> {
++        let mut store = store.as_context_mut();
++        let result = unsafe { call_post_return(&mut store, self.func, self.arg, self.flags) }
++            .and_then(|()| store.0.exit_guest_sync_call());
++        if result.is_err() {
++            store.0.set_trapped();
++        }
++        result
+     }
+ }
+ 
+--- a/wasmtime/src/runtime/component/func/host.rs
++++ b/wasmtime/src/runtime/component/func/host.rs
+@@ -40,7 +40,8 @@
+     /// This is used, for example, when a component imports a host function and
+     /// this will determine if the host function can be imported with the given
+     /// type.
+-    typecheck: fn(TypeFuncIndex, &InstanceType<'_>) -> Result<()>,
++    /// Its argument is `func`.
++    typecheck: fn(&(dyn Any + Send + Sync), TypeFuncIndex, &InstanceType<'_>) -> Result<()>,
+ 
+     /// The actual host function.
+     ///
+@@ -52,6 +53,10 @@
+     /// Whether or not this host function was defined in such a way that async
+     /// stack switching is required when calling it.
+     asyncness: Asyncness,
++
++    /// For a raw host function, makes the copy of `func` a component
++    /// imports (`RawHostFn::for_component`).
++    for_component: Option<fn(&(dyn Any + Send + Sync)) -> Result<Box<dyn Any + Send + Sync>>>,
+ }
+ 
+ impl core::fmt::Debug for HostFunc {
+@@ -141,9 +146,10 @@
+     {
+         Ok(try_new::<Arc<_>>(HostFunc {
+             entrypoint: F::cabi_entrypoint,
+-            typecheck: F::typecheck,
++            typecheck: |_, ty, types| <F as HostFn<T, P, R>>::typecheck(ty, types),
+             func: try_new::<Box<_>>(func)?,
+             asyncness,
++            for_component: None,
+         })?)
+     }
+ 
+@@ -222,6 +228,44 @@
+         )
+     }
+ 
++    /// Equivalent of `Linker::func_new_raw`
++    pub(crate) fn func_new_raw<T, F>(func: F) -> Result<Arc<HostFunc>>
++    where
++        T: 'static,
++        F: RawHostFn<T>,
++    {
++        Ok(try_new::<Arc<_>>(HostFunc {
++            entrypoint: <RawHostFnAdapter<F> as HostFn<T, F::Params, F::Results>>::cabi_entrypoint,
++            typecheck: |func, ty, types| {
++                typecheck_async(false, types.types[ty].async_)?;
++                let func = func.downcast_ref::<RawHostFnAdapter<F>>().unwrap();
++                func.0.typecheck(&ComponentFunc::from(ty, types))
++            },
++            func: try_new::<Box<_>>(RawHostFnAdapter(func))?,
++            asyncness: Asyncness::No,
++            for_component: Some(|func| {
++                let func = func.downcast_ref::<RawHostFnAdapter<F>>().unwrap();
++                Ok(try_new::<Box<_>>(RawHostFnAdapter(func.0.for_component()?))?)
++            }),
++        })?)
++    }
++
++    /// This function as a component imports it, in `Linker::instantiate_pre`:
++    /// a copy for a raw host function, which keeps what it learns of the
++    /// component (`RawHostFn::for_component`), and otherwise itself.
++    pub(crate) fn for_component(self: &Arc<Self>) -> Result<Arc<HostFunc>> {
++        let Some(for_component) = self.for_component else {
++            return Ok(self.clone());
++        };
++        Ok(try_new::<Arc<_>>(HostFunc {
++            entrypoint: self.entrypoint,
++            typecheck: self.typecheck,
++            func: for_component(&*self.func)?,
++            asyncness: self.asyncness,
++            for_component: self.for_component,
++        })?)
++    }
++
+     /// Equivalent of `Linker::func_new_async`
+     #[cfg(feature = "async")]
+     pub(crate) fn func_new_async<T, F>(func: F) -> Result<Arc<HostFunc>>
+@@ -287,7 +331,7 @@
+     }
+ 
+     pub fn typecheck(&self, ty: TypeFuncIndex, types: &InstanceType<'_>) -> Result<()> {
+-        (self.typecheck)(ty, types)
++        (self.typecheck)(&*self.func, ty, types)
+     }
+ 
+     pub fn lowering(&self) -> VMLowering {
+@@ -304,7 +348,8 @@
+ }
+ 
+ /// Argument to [`HostFn::lift_params`]
+-enum Source<'a> {
++#[doc(hidden)]
++pub enum Source<'a> {
+     /// The parameters come from flat wasm arguments which are provided here.
+     Flat(&'a [ValRaw]),
+     /// The parameters come from linear memory at the provided offset, which is
+@@ -313,7 +358,8 @@
+ }
+ 
+ /// Argument to [`HostFn::lower_result`]
+-enum Destination<'a> {
++#[doc(hidden)]
++pub enum Destination<'a> {
+     /// The result is stored in flat parameters whose storage is provided here.
+     Flat(&'a mut [MaybeUninit<ValRaw>]),
+     /// The result is stored in linear memory at the provided offset, which is
+@@ -358,6 +404,23 @@
+         dst: Destination<'_>,
+     ) -> Result<()>;
+ 
++    /// `lift_params`, for implementations that need `self`.
++    fn lift_params_with(&self, cx: &mut LiftContext<'_>, ty: TypeFuncIndex, source: Source<'_>) -> Result<P> {
++        Self::lift_params(cx, ty, source)
++    }
++
++    /// `lower_result`, for implementations that need `self`. The async ABI
++    /// uses `lower_result`.
++    fn lower_result_with(
++        &self,
++        cx: &mut LowerContext<'_, T>,
++        ty: TypeFuncIndex,
++        result: R,
++        dst: Destination<'_>,
++    ) -> Result<()> {
++        Self::lower_result(cx, ty, result, dst)
++    }
++
+     /// Raw entrypoint invoked by Cranelift.
+     ///
+     /// # Safety
+@@ -476,7 +539,7 @@
+             .store
+             .0
+             .host_task_delete(entered_host_task, materialized_host_task)?;
+-        Self::lower_result(&mut lower, ty, ret, dst)
++        self.lower_result_with(&mut lower, ty, ret, dst)
+     }
+ 
+     /// Implementation of the "async" ABI of the component model.
+@@ -591,7 +654,7 @@
+                 )?)
+             }
+         };
+-        let params = Self::lift_params(lift, ty, src)?;
++        let params = self.lift_params_with(lift, ty, src)?;
+         Ok((params, &storage[param_flat_count.unwrap_or(1)..]))
+     }
+ }
+@@ -833,3 +896,85 @@
+     }
+     Ok(ptr)
+ }
++
++/// A host function that does its own lifting and lowering.
++///
++/// For embedders that bring their own value representation, such as bindings
++/// for other languages, which can use neither Rust generics nor `Val`. The
++/// three steps run in order for each call: `lift_params` reads the arguments
++/// (`ty` is the function's type), `run` runs the function, and
++/// `lower_results` writes its results. When it is linked, `typecheck` checks
++/// it against the type it is imported with, with the resource types the
++/// import resolves to. Raw host functions can't be lowered with the `async`
++/// option.
++///
++/// A component calls its own copy of the function, made by `for_component`
++/// when it is linked (`Linker::instantiate_pre`), and dropped with the
++/// `InstancePre` and the instances made from it. So the function can keep
++/// what it learns of one component, such as how to lift its arguments,
++/// for as long as that component is in use and no longer.
++#[doc(hidden)]
++pub trait RawHostFn<T: 'static>: Send + Sync + 'static {
++    /// The lifted arguments.
++    type Params;
++    /// The results, to be lowered.
++    type Results: Send + Sync + 'static;
++    /// Checks that the function can be imported with type `ty`.
++    fn typecheck(&self, ty: &ComponentFunc) -> Result<()>;
++    /// The copy of the function a component imports.
++    fn for_component(&self) -> Result<Self>
++    where
++        Self: Sized;
++    /// Lifts the arguments.
++    fn lift_params(&self, cx: &mut LiftContext<'_>, ty: TypeFuncIndex, src: Source<'_>) -> Result<Self::Params>;
++    /// Runs the function.
++    fn run(&self, store: StoreContextMut<'_, T>, params: Self::Params) -> Result<Self::Results>;
++    /// Lowers the results.
++    fn lower_results(
++        &self,
++        cx: &mut LowerContext<'_, T>,
++        ty: TypeFuncIndex,
++        results: Self::Results,
++        dst: Destination<'_>,
++    ) -> Result<()>;
++}
++
++struct RawHostFnAdapter<F>(F);
++
++impl<T, F> HostFn<T, F::Params, F::Results> for RawHostFnAdapter<F>
++where
++    T: 'static,
++    F: RawHostFn<T>,
++{
++    type Output = Result<F::Results>;
++
++    fn typecheck(ty: TypeFuncIndex, types: &InstanceType<'_>) -> Result<()> {
++        typecheck_async(false, types.types[ty].async_)
++    }
++
++    fn run(&self, store: StoreContextMut<'_, T>, params: F::Params) -> Result<F::Results> {
++        self.0.run(store, params)
++    }
++
++    fn lift_params(_: &mut LiftContext<'_>, _: TypeFuncIndex, _: Source<'_>) -> Result<F::Params> {
++        bail!("raw host functions can't be lowered with the async option")
++    }
++
++    fn lower_result(_: &mut LowerContext<'_, T>, _: TypeFuncIndex, _: F::Results, _: Destination<'_>) -> Result<()> {
++        bail!("raw host functions can't be lowered with the async option")
++    }
++
++    fn lift_params_with(&self, cx: &mut LiftContext<'_>, ty: TypeFuncIndex, src: Source<'_>) -> Result<F::Params> {
++        self.0.lift_params(cx, ty, src)
++    }
++
++    fn lower_result_with(
++        &self,
++        cx: &mut LowerContext<'_, T>,
++        ty: TypeFuncIndex,
++        result: F::Results,
++        dst: Destination<'_>,
++    ) -> Result<()> {
++        self.0.lower_results(cx, ty, result, dst)
++    }
++}
+--- a/wasmtime/src/runtime/component/func/typed.rs
++++ b/wasmtime/src/runtime/component/func/typed.rs
+@@ -252,6 +252,7 @@
+             if Return::flatten_count() <= MAX_FLAT_RESULTS {
+                 self.func.call_raw(
+                     store.as_context_mut(),
++                    None,
+                     |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
+                         let dst = storage_as_slice_mut(dst);
+                         Self::lower_args(cx, ty, dst, &params)
+@@ -261,6 +262,7 @@
+             } else {
+                 self.func.call_raw(
+                     store.as_context_mut(),
++                    None,
+                     |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
+                         let dst = storage_as_slice_mut(dst);
+                         Self::lower_args(cx, ty, dst, &params)
+--- a/wasmtime/src/runtime/component/linker.rs
++++ b/wasmtime/src/runtime/component/linker.rs
+@@ -266,7 +266,7 @@
+             }
+             let import = match cur {
+                 Definition::Module(m) => RuntimeImport::Module(m.clone()),
+-                Definition::Func(f) => RuntimeImport::Func(f.clone()),
++                Definition::Func(f) => RuntimeImport::Func(f.for_component()?),
+                 Definition::Resource(t, dtor) => RuntimeImport::Resource {
+                     ty: *t,
+                     dtor: dtor.clone(),
+@@ -826,6 +826,17 @@
+         Ok(())
+     }
+ 
++    /// Defines a host function that does its own lifting and lowering; see
++    /// [`RawHostFn`](crate::component::__internal::RawHostFn).
++    #[doc(hidden)]
++    pub fn func_new_raw<F>(&mut self, name: &str, func: F) -> Result<()>
++    where
++        F: crate::component::__internal::RawHostFn<T>,
++    {
++        self.insert(name, Definition::Func(HostFunc::func_new_raw(func)?))?;
++        Ok(())
++    }
++
+     /// Define a new host-provided function using dynamically typed values.
+     ///
+     /// The `name` provided is the name of the function to define and the
+--- a/wasmtime/src/runtime/component/mod.rs
++++ b/wasmtime/src/runtime/component/mod.rs
+@@ -158,7 +158,9 @@
+ #[doc(hidden)]
+ pub mod __internal {
+     pub use super::func::{
+-        ComponentVariant, LiftContext, LowerContext, bad_type_info, format_flags, lower_payload,
++        ComponentVariant, Destination, LiftContext, LowerContext, PostReturn, RawHostFn, Source,
++        bad_type_info,
++        format_flags, lower_payload,
+         typecheck_enum, typecheck_flags, typecheck_record, typecheck_variant,
+     };
+     pub use super::matching::InstanceType;
+--- a/wasmtime/src/runtime/component/resources/ty.rs
++++ b/wasmtime/src/runtime/component/resources/ty.rs
+@@ -115,7 +115,8 @@
+         }
+     }
+ 
+-    pub(crate) fn as_host_dynamic(&self) -> Option<u32> {
++    /// The payload of a type made with [`ResourceType::host_dynamic`].
++    pub fn as_host_dynamic(&self) -> Option<u32> {
+         match self.kind {
+             ResourceTypeKind::HostDynamic(payload) => Some(payload),
+             _ => None,

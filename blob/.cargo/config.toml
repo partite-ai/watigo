@@ -1,0 +1,29 @@
+[build]
+target = "aarch64-unknown-none"
+
+# x18 is the platform register on macOS and Windows (the kernel may clobber
+# it), and Go's signal handler on linux/arm64 reads the current goroutine from
+# x28 in non-cgo builds. The blob runs on all of them, so it uses neither.
+#
+# The bare-metal target assumes strict alignment, as a kernel without the MMU
+# set up must; the blob runs in user space on Linux and macOS, where
+# unaligned access to normal memory is fine. Without -strict-align, LLVM
+# copies small structs inline instead of calling memcpy, and accesses it
+# can't prove aligned (guest memory, packed data) aren't split into bytes:
+# 5-10% faster calls, 7% on rich values (bench/), and a 5% smaller blob.
+# (rustc warns that both features are unknown to it; LLVM applies them.)
+#
+# No unwind tables (.eh_frame): nothing unwinds the blob's frames. Panics
+# abort, and wasmtime walks wasm stacks by frame pointer. 5% of the blob.
+# build-x86_64.sh passes the same flag.
+[target.aarch64-unknown-none]
+rustflags = [
+  "-Z", "fixed-x18", "-C", "target-feature=+reserve-x28,-strict-align",
+  "-C", "relocation-model=pic", "-C", "force-unwind-tables=no",
+]
+
+# core/alloc must be rebuilt so the precompiled copies, built without the
+# register reservations above, never touch x18/x28.
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]

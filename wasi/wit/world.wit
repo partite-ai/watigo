@@ -1,0 +1,12 @@
+// The worlds watigo's WASI implements. The WIT in deps is WASI 0.2.12's,
+// from wasmtime-wasi and wasmtime-wasi-http 46.0.1.
+package watigo:wasi;
+
+world command {
+  include wasi:cli/command@0.2.12;
+  import wasi:http/outgoing-handler@0.2.12;
+}
+
+world proxy {
+  include wasi:http/proxy@0.2.12;
+}

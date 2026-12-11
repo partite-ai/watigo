@@ -1,0 +1,29 @@
+diff -ruN a/cranelift-codegen/src/isa/aarch64/abi.rs b/cranelift-codegen/src/isa/aarch64/abi.rs
+--- a/cranelift-codegen/src/isa/aarch64/abi.rs
++++ b/cranelift-codegen/src/isa/aarch64/abi.rs
+@@ -1278,6 +1278,9 @@
+             .cloned()
+             .filter(|r| {
+                 is_reg_saved_in_prologue(call_conv, flags.enable_pinned_reg(), sig, r.to_reg())
++                    // x28 is reserved (create_reg_env): never written, so
++                    // never saved, and never restored to a stale value.
++                    && r.to_reg() != xreg(28).to_real_reg().unwrap()
+             })
+             .collect();
+ 
+@@ -1752,8 +1755,13 @@
+                 .with(preg(xreg(24)))
+                 .with(preg(xreg(25)))
+                 .with(preg(xreg(26)))
+-                .with(preg(xreg(27)))
+-                .with(preg(xreg(28))),
++                .with(preg(xreg(27))),
++            // x28 is reserved for the embedder and not allocatable: watigo
++            // runs this code on threads where the Go runtime keeps its
++            // current goroutine in x28, which its signal handler reads. Only
++            // the atomic sequences without LSE and the 128-bit CAS still
++            // name x28; they come from the threads proposal, which watigo
++            // leaves off.
+             PRegSet::empty()
+                 .with(preg(vreg(8)))
+                 .with(preg(vreg(9)))

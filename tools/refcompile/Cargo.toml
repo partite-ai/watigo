@@ -1,0 +1,25 @@
+[package]
+name = "refcompile"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+# Development-only helper: compiles the core-module test artifacts with
+# wasmtime 51.0.1 (internal/testdata/generate.sh).
+
+[dependencies]
+wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "std", "anyhow", "component-model", "gc", "gc-drc"] }
+# Both Cranelift backends: artifacts for aarch64 and x86_64 (TARGET).
+cranelift-codegen = { version = "=0.138.1", features = ["arm64", "x86"] }
+wat = "1"
+anyhow = "1"
+
+[workspace]
+
+# Cranelift with x28 reserved on aarch64 (blob/patches), as in the blob, so
+# artifacts match the blob's in-process compiler byte for byte. Only the code
+# generator is patched here; the rest of the blob's no-std patch doesn't
+# affect generated code.
+[patch.crates-io]
+cranelift-codegen = { path = "../../blob/vendor/cranelift-codegen" }

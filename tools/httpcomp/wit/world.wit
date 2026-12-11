@@ -1,0 +1,8 @@
+// deps is a copy of wasi/wit/deps, without cli.wit's
+// imports of the unstable wasi:clocks/timezone, which wit-bindgen 0.46
+// can't parse.
+package watigo:httptest;
+
+world proxy {
+  include wasi:http/proxy@0.2.12;
+}

@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Actions are pinned to commits; Dependabot (.github/dependabot.yml) updates
+# the pins.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # gofmt, and go vet for every platform watigo builds for.
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "not gofmt'd:"; echo "$out"; exit 1; fi
+      # -framepointer=false: internal/rt's stack switches install another
+      # stack's frame pointer, which vet's framepointer heuristic reports as
+      # clobbering it (internal/rt/asm_*.s, toGo). internal/rt holds all the
+      # repository's assembly.
+      - name: vet
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for p in linux/arm64 linux/amd64 darwin/arm64 darwin/amd64 windows/arm64 windows/amd64; do
+            echo "== $p"
+            GOOS=${p%/*} GOARCH=${p#*/} go vet -framepointer=false ./...
+            GOOS=${p%/*} GOARCH=${p#*/} go vet -framepointer=false -tags watigo_nocompiler ./...
+          done
+          cd bench && go vet ./...
+
+  # The tests on each platform, with and without the compiler.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go.mod
+      - name: test
+        run: go test -count=1 -timeout 20m ./...
+      - name: test, runtime only
+        run: go test -count=1 -timeout 20m -tags watigo_nocompiler ./...
+
+  # macOS on arm64 also runs the amd64 build under Rosetta, the race
+  # detector, and the pinning code path.
+  test-darwin-extra:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go.mod
+      - name: install Rosetta
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+      - name: test, amd64
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: amd64
+        run: |
+          go test -count=1 -timeout 20m ./...
+          go test -count=1 -timeout 20m -tags watigo_nocompiler ./...
+      - name: race
+        run: go test -count=1 -timeout 30m -race ./wasi . ./component ./internal/gentest ./internal/rt
+      - name: pin
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 -timeout 20m -tags watigo_pin . ./component
+
+  # The checked-in blobs and their notices are what their sources build, in
+  # the canonical container (blob/build-canonical.sh).
+  blobs:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build
+        run: ./blob/build-canonical.sh
+      - name: compare
+        run: |
+          git status --short -- internal/rt THIRD_PARTY_LICENSES
+          git diff --quiet -- internal/rt THIRD_PARTY_LICENSES ||
+            { echo "the blobs or THIRD_PARTY_LICENSES differ from what blob/ builds: run blob/build-canonical.sh"; exit 1; }

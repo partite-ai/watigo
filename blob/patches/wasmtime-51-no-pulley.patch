@@ -1,0 +1,10 @@
+--- a/wasmtime/Cargo.toml
++++ b/wasmtime/Cargo.toml
+@@ -398,7 +398,6 @@
+ 
+ [dependencies.wasmtime-cranelift]
+ version = "=51.0.1"
+-features = ["pulley"]
+ optional = true
+ package = "wasmtime-internal-cranelift"
+ 

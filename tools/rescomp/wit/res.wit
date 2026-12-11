@@ -1,0 +1,63 @@
+package watigo:res;
+
+/// Implemented by the host (Go).
+interface host {
+  resource counter {
+    constructor(start: u32);
+    /// Adds n; returns the new value.
+    add: func(n: u32) -> u32;
+    get: func() -> u32;
+  }
+  /// A counter made by a host function rather than the constructor.
+  make-counter: func(start: u32) -> counter;
+  /// Parses a number.
+  parse: func(s: string) -> result<u32, string>;
+  /// Fails without a payload.
+  check: func(ok: bool) -> result;
+}
+
+/// Exported by the guest.
+interface api {
+  use host.{counter};
+
+  /// Calls c.add(n) twice through the borrow; returns c.get().
+  bump: func(c: borrow<counter>, n: u32) -> u32;
+  /// Keeps c until drop-kept, which drops it: the host's destructor runs then.
+  keep: func(c: counter);
+  drop-kept: func();
+  /// Returns c: own in, own out.
+  pass: func(c: counter) -> counter;
+  /// Makes a counter with the host's constructor, adds 1, and returns it.
+  make: func(start: u32) -> counter;
+  /// Makes a counter with host.make-counter and returns it.
+  make2: func(start: u32) -> counter;
+
+  /// Implemented by the guest.
+  resource acc {
+    constructor(start: u64);
+    push: func(x: u64);
+    total: func() -> u64;
+  }
+  total-of: func(a: borrow<acc>) -> u64;
+  /// Takes a, drops it, and returns its total.
+  consume: func(a: acc) -> u64;
+  /// Calls host.parse, adding 1 to the number.
+  try-parse: func(s: string) -> result<u32, string>;
+  /// Calls host.check.
+  try-check: func(ok: bool) -> result;
+  /// How many accs are alive in the guest.
+  live: func() -> u32;
+  /// Makes n accs, starting at 0, 1, ...: resources in memory.
+  make-accs: func(n: u32) -> list<acc>;
+  /// Sums the accs' totals.
+  sum-accs: func(xs: list<borrow<acc>>) -> u64;
+  /// Sums the counters' values, and drops them.
+  sum-counters: func(xs: list<counter>) -> u32;
+  /// Makes counters starting at 0, 1, ...
+  make-counters: func(n: u32) -> list<counter>;
+}
+
+world res {
+  import host;
+  export api;
+}

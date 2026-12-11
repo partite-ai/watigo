@@ -1,0 +1,538 @@
+diff -ruN a/cranelift-bforest/Cargo.toml nostd/cranelift-bforest/Cargo.toml
+--- a/cranelift-bforest/Cargo.toml
++++ nostd/cranelift-bforest/Cargo.toml
+@@ -45,6 +45,7 @@
+ [dependencies.wasmtime-core]
+ version = "=51.0.1"
+ package = "wasmtime-internal-core"
++default-features = false
+ 
+ [lints.clippy]
+ allow_attributes_without_reason = "warn"
+diff -ruN a/cranelift-codegen/Cargo.toml nostd/cranelift-codegen/Cargo.toml
+--- a/cranelift-codegen/Cargo.toml
++++ nostd/cranelift-codegen/Cargo.toml
+@@ -106,7 +106,7 @@
+ 
+ [dependencies.anyhow]
+ version = "1.0.103"
+-features = ["std"]
++features = []
+ optional = true
+ default-features = false
+ 
+@@ -178,6 +178,7 @@
+ [dependencies.regalloc2]
+ version = "0.15.2"
+ features = ["checker"]
++default-features = false
+ 
+ [dependencies.rustc-hash]
+ version = "2.1.1"
+diff -ruN a/cranelift-entity/Cargo.toml nostd/cranelift-entity/Cargo.toml
+--- a/cranelift-entity/Cargo.toml
++++ nostd/cranelift-entity/Cargo.toml
+@@ -61,6 +61,7 @@
+ [dependencies.wasmtime-core]
+ version = "=51.0.1"
+ package = "wasmtime-internal-core"
++default-features = false
+ 
+ [lints.clippy]
+ allow_attributes_without_reason = "warn"
+diff -ruN a/cranelift-native/src/lib.rs nostd/cranelift-native/src/lib.rs
+--- a/cranelift-native/src/lib.rs
++++ nostd/cranelift-native/src/lib.rs
+@@ -2,15 +2,19 @@
+ //! Cranelift to generate code to run on the same machine.
+ 
+ #![deny(missing_docs)]
++#![no_std]
+ 
++#[cfg(feature = "std")]
++extern crate std;
++
+ use cranelift_codegen::isa;
+ use cranelift_codegen::settings::Configurable;
+ use target_lexicon::Triple;
+ 
+-#[cfg(all(target_arch = "riscv64", target_os = "linux"))]
++#[cfg(all(feature = "std", target_arch = "riscv64", target_os = "linux"))]
+ mod riscv;
+ 
+-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[cfg(all(feature = "std", target_arch = "aarch64", target_os = "macos"))]
+ mod macos;
+ 
+ /// Return an `isa` builder configured for the current host
+@@ -46,7 +50,7 @@
+ /// useful when more than one backend exists for a given target
+ /// (e.g., on x86-64).
+ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'static str> {
+-    #[cfg(target_arch = "x86_64")]
++    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+     {
+         if !std::is_x86_feature_detected!("sse2") {
+             return Err("x86 support requires SSE2");
+@@ -111,7 +115,7 @@
+         }
+     }
+ 
+-    #[cfg(target_arch = "aarch64")]
++    #[cfg(all(feature = "std", target_arch = "aarch64"))]
+     {
+         if std::arch::is_aarch64_feature_detected!("lse") {
+             isa_builder.enable("has_lse").unwrap();
+@@ -148,7 +152,7 @@
+ 
+     // `is_s390x_feature_detected` is nightly only for now, so use the
+     // STORE FACILITY LIST EXTENDED instruction as a temporary measure.
+-    #[cfg(target_arch = "s390x")]
++    #[cfg(all(feature = "std", target_arch = "s390x"))]
+     {
+         let mut facility_list: [u64; 4] = [0; 4];
+         unsafe {
+@@ -180,7 +184,7 @@
+ 
+     // `is_riscv_feature_detected` is nightly only for now, use
+     // getauxval from the libc crate directly as a temporary measure.
+-    #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
++    #[cfg(all(feature = "std", target_arch = "riscv64", target_os = "linux"))]
+     {
+         // Try both hwcap and cpuinfo
+         // HWCAP only returns single letter extensions, cpuinfo returns all of
+diff -ruN a/wasmtime/Cargo.toml nostd/wasmtime/Cargo.toml
+--- a/wasmtime/Cargo.toml
++++ nostd/wasmtime/Cargo.toml
+@@ -83,7 +83,6 @@
+ ]
+ cranelift = [
+     "dep:wasmtime-cranelift",
+-    "std",
+     "wasmtime-unwinder/cranelift",
+ ]
+ custom-fiber = ["wasmtime-fiber?/custom"]
+@@ -189,6 +188,7 @@
+     "wasmtime-environ/stack-switching",
+ ]
+ std = [
++    "wasmtime-cranelift?/std",
+     "postcard/use-std",
+     "wasmtime-environ/std",
+     "wasmtime-core/std",
+@@ -213,10 +213,7 @@
+     "component-model",
+     "std",
+ ]
+-winch = [
+-    "dep:wasmtime-winch",
+-    "std",
+-]
++winch = ["dep:wasmtime-winch"]
+ wit-parser = [
+     "dep:wit-parser",
+     "component-model",
+@@ -566,3 +563,9 @@
+     "cfg(fuzzing)",
+     "cfg(gc_zeal)",
+ ]
++
++# The blob's stand-in for `std` (blob/std): there is no real one on its
++# bare-metal target.
++[dependencies.std]
++package = "watigo-blob-std"
++path = "../../std"
+diff -ruN a/wasmtime/src/compile/code_builder.rs nostd/wasmtime/src/compile/code_builder.rs
+--- a/wasmtime/src/compile/code_builder.rs
++++ nostd/wasmtime/src/compile/code_builder.rs
+@@ -110,6 +110,7 @@
+         self.wasm = Some(wasm_bytes.into());
+         self.wasm_path = wasm_path.map(|p| p.into());
+ 
++        #[cfg(feature = "std")]
+         if self.wasm_path.is_some() {
+             self.dwarf_package_from_wasm_path()?;
+         }
+@@ -166,6 +167,7 @@
+     ///
+     /// If DWARF fusion is performed and the DWARF packaged file cannot be read
+     /// then an error will be returned.
++    #[cfg(feature = "std")]
+     pub fn wasm_binary_file(&mut self, file: &'a Path) -> Result<&mut Self> {
+         let wasm = std::fs::read(file)
+             .with_context(|| format!("failed to read input file: {}", file.display()))?;
+@@ -184,6 +186,7 @@
+     ///
+     /// In addition to the errors returned by [`CodeBuilder::wasm_binary_file`]
+     /// this may also fail if the text format is read and the syntax is invalid.
++    #[cfg(feature = "std")]
+     pub fn wasm_binary_or_text_file(&mut self, file: &'a Path) -> Result<&mut Self> {
+         #[cfg(feature = "wat")]
+         {
+@@ -716,6 +719,7 @@
+     /// [`CodeBuilder::wasm_binary_file`].
+     ///
+     /// This method will also return an error if `file` cannot be read.
++    #[cfg(feature = "std")]
+     pub fn dwarf_package_file(&mut self, file: &Path) -> Result<&mut Self> {
+         if self.dwarf_package.is_some() {
+             bail!("cannot call `dwarf_package` or `dwarf_package_file` twice");
+@@ -729,6 +733,7 @@
+         Ok(self)
+     }
+ 
++    #[cfg(feature = "std")]
+     fn dwarf_package_from_wasm_path(&mut self) -> Result<&mut Self> {
+         let dwarf_package_path_buf = self.wasm_path.as_ref().unwrap().with_extension("dwp");
+         if dwarf_package_path_buf.exists() {
+diff -ruN a/wasmtime-cranelift/Cargo.toml nostd/wasmtime-cranelift/Cargo.toml
+--- a/wasmtime-cranelift/Cargo.toml
++++ nostd/wasmtime-cranelift/Cargo.toml
+@@ -34,6 +34,7 @@
+ resolver = "2"
+ 
+ [features]
++std = ["cranelift-codegen/std", "cranelift-codegen/timing"]
+ all-arch = ["cranelift-codegen/all-arch"]
+ host-arch = ["cranelift-codegen/host-arch"]
+ pulley = [
+@@ -49,9 +50,9 @@
+ [dependencies.cranelift-codegen]
+ version = "0.138.1"
+ features = [
++    "core",
+     "unwind",
+     "host-arch",
+-    "timing",
+     "incremental-cache",
+ ]
+ default-features = false
+@@ -65,20 +66,23 @@
+ 
+ [dependencies.cranelift-frontend]
+ version = "0.138.1"
++default-features = false
++features = ["core"]
+ 
+ [dependencies.cranelift-native]
+ version = "0.138.1"
++default-features = false
++features = ["core"]
+ 
+ [dependencies.gimli]
+ version = "0.33.0"
+-features = [
+-    "read",
+-    "std",
+-]
++features = ["read"]
+ default-features = false
+ 
+ [dependencies.itertools]
+ version = "0.14.0"
++default-features = false
++features = ["use_alloc"]
+ 
+ [dependencies.log]
+ version = "0.4.28"
+@@ -89,8 +93,7 @@
+ features = [
+     "read_core",
+     "elf",
+-    "write",
+-    "std",
++    "write_core",
+ ]
+ default-features = false
+ 
+@@ -107,6 +110,7 @@
+ 
+ [dependencies.thiserror]
+ version = "2.0.17"
++default-features = false
+ 
+ [dependencies.wasmparser]
+ version = "0.263.0"
+@@ -177,3 +181,9 @@
+     "cfg(fuzzing)",
+     "cfg(gc_zeal)",
+ ]
++
++# The blob's stand-in for `std` (blob/std): there is no real one on its
++# bare-metal target.
++[dependencies.std]
++package = "watigo-blob-std"
++path = "../../std"
+diff -ruN a/wasmtime-cranelift/src/compiler.rs nostd/wasmtime-cranelift/src/compiler.rs
+--- a/wasmtime-cranelift/src/compiler.rs
++++ nostd/wasmtime-cranelift/src/compiler.rs
+@@ -599,9 +599,12 @@
+             compiler.cx.debug_slot_descriptor = Some(slot_builder);
+         }
+ 
+-        let timing = cranelift_codegen::timing::take_current();
+-        log::debug!("`{symbol}` translated to CLIF in {:?}", timing.total());
+-        log::trace!("`{symbol}` timing info\n{timing}");
++        #[cfg(feature = "std")]
++        {
++            let timing = cranelift_codegen::timing::take_current();
++            log::debug!("`{symbol}` translated to CLIF in {:?}", timing.total());
++            log::trace!("`{symbol}` timing info\n{timing}");
++        }
+ 
+         Ok(CompiledFunctionBody {
+             code: box_dyn_any_compiler_context(Some(compiler.cx)),
+@@ -1104,9 +1107,12 @@
+             compiler.finish(&symbol)?
+         };
+ 
+-        let timing = cranelift_codegen::timing::take_current();
+-        log::debug!("`{symbol}` compiled in {:?}", timing.total());
+-        log::trace!("`{symbol}` timing info\n{timing}");
++        #[cfg(feature = "std")]
++        {
++            let timing = cranelift_codegen::timing::take_current();
++            log::debug!("`{symbol}` compiled in {:?}", timing.total());
++            log::trace!("`{symbol}` timing info\n{timing}");
++        }
+ 
+         func_body.code = box_dyn_any_compiled_function(compiled_func);
+         Ok(())
+@@ -1701,6 +1707,7 @@
+         let compilation_result =
+             compile_maybe_cached(context, isa, self.cx.incremental_cache_ctx.as_mut());
+ 
++        #[cfg(feature = "std")]
+         if let Some(path) = &self.compiler.clif_dir {
+             use std::io::Write;
+ 
+diff -ruN a/wasmtime-cranelift/src/debug/transform/expression.rs nostd/wasmtime-cranelift/src/debug/transform/expression.rs
+--- a/wasmtime-cranelift/src/debug/transform/expression.rs
++++ nostd/wasmtime-cranelift/src/debug/transform/expression.rs
+@@ -388,7 +388,7 @@
+                                 }
+                                 CompiledExpressionPart::Local { label, trailing } => {
+                                     let loc =
+-                                        *label_location.get(&label).context("label_location")?;
++                                        *label_location.get(label).context("label_location")?;
+                                     if let Some(expr) = translate_loc(loc, isa, *trailing)? {
+                                         code_buf.extend_from_slice(&expr)
+                                     } else {
+diff -ruN a/wasmtime-environ/Cargo.toml nostd/wasmtime-environ/Cargo.toml
+--- a/wasmtime-environ/Cargo.toml
++++ nostd/wasmtime-environ/Cargo.toml
+@@ -45,9 +45,7 @@
+ compile = [
+     "gimli/write",
+     "object/write_core",
+-    "std",
+     "dep:wasm-encoder",
+-    "dep:wasmprinter",
+ ]
+ component-model = [
+     "dep:wasmtime-component-util",
+@@ -76,7 +74,7 @@
+     "cpp_demangle?/std",
+     "rustc-demangle?/std",
+ ]
+-threads = ["std"]
++threads = []
+ wmemcheck = ["std"]
+ 
+ [lib]
+@@ -186,6 +184,8 @@
+ [dependencies.wasm-encoder]
+ version = "0.263.0"
+ optional = true
++default-features = false
++features = ["component-model"]
+ 
+ [dependencies.wasmparser]
+ version = "0.263.0"
+@@ -289,3 +289,9 @@
+     "cfg(fuzzing)",
+     "cfg(gc_zeal)",
+ ]
++
++# The blob's stand-in for `std` (blob/std): there is no real one on its
++# bare-metal target.
++[dependencies.std]
++package = "watigo-blob-std"
++path = "../../std"
+diff -ruN a/wasmtime-environ/src/compile/module_types.rs nostd/wasmtime-environ/src/compile/module_types.rs
+--- a/wasmtime-environ/src/compile/module_types.rs
++++ nostd/wasmtime-environ/src/compile/module_types.rs
+@@ -160,7 +160,7 @@
+         let sub_ty = &self.types[for_func_ty];
+         let trampoline = sub_ty.unwrap_func().trampoline_type().panic_on_oom();
+ 
+-        if let Some(idx) = self.trampoline_types.get(&trampoline) {
++        if let Some(idx) = self.trampoline_types.get(&*trampoline) {
+             // We've already interned this trampoline type; reuse it.
+             *idx
+         } else {
+diff -ruN a/wasmtime-environ/src/component/dfg.rs nostd/wasmtime-environ/src/component/dfg.rs
+--- a/wasmtime-environ/src/component/dfg.rs
++++ nostd/wasmtime-environ/src/component/dfg.rs
+@@ -35,7 +35,7 @@
+ };
+ use cranelift_entity::EntitySet;
+ use cranelift_entity::packed_option::PackedOption;
+-use indexmap::IndexMap;
++use crate::index_map::IndexMap;
+ use info::LinearMemoryOptions;
+ use std::collections::HashMap;
+ use std::hash::Hash;
+diff -ruN a/wasmtime-environ/src/component/translate/adapt.rs nostd/wasmtime-environ/src/component/translate/adapt.rs
+--- a/wasmtime-environ/src/component/translate/adapt.rs
++++ nostd/wasmtime-environ/src/component/translate/adapt.rs
+@@ -223,6 +223,7 @@
+             // transform `wasm` into `&'data [u8]` which is much easier to work
+             // with here.
+             let wasm = &*self.scope_vec.push(wasm);
++            #[cfg(feature = "wasmprinter")]
+             if log::log_enabled!(log::Level::Trace) {
+                 match wasmprinter::print_bytes(wasm) {
+                     Ok(s) => log::trace!("generated adapter module:\n{s}"),
+diff -ruN a/wasmtime-environ/src/component/translate/inline.rs nostd/wasmtime-environ/src/component/translate/inline.rs
+--- a/wasmtime-environ/src/component/translate/inline.rs
++++ nostd/wasmtime-environ/src/component/translate/inline.rs
+@@ -58,6 +58,8 @@
+     nested_modules: &PrimaryMap<StaticModuleIndex, ModuleTranslation<'_>>,
+     nested_components: &PrimaryMap<StaticComponentIndex, Translation<'_>>,
+ ) -> Result<dfg::ComponentDfg> {
++    // Declared before `inliner`, which may borrow from it until dropped.
++    let types_ref = result.types_ref();
+     let mut inliner = Inliner {
+         nested_modules,
+         nested_components,
+@@ -78,7 +80,6 @@
+     let mut args = HashMap::with_capacity(result.exports.len());
+     let mut path = Vec::new();
+     types.resources_mut().set_current_instance(index);
+-    let types_ref = result.types_ref();
+     for init in result.initializers.iter() {
+         let (name, ty) = match *init {
+             LocalInitializer::Import(name, ty) => (name, ty),
+@@ -1246,13 +1247,13 @@
+                         )
+                     }
+                     ModuleDef::Import(path, ty) => {
+-                        let mut defs = IndexMap::new();
++                        let mut defs = IndexMap::default();
+                         for ((module, name), _) in types[*ty].imports.iter() {
+                             let instance = args[module.as_str()];
+                             let def =
+                                 self.core_def_of_module_instance_export(frame, instance, name);
+                             defs.entry(module.to_string())
+-                                .or_insert(IndexMap::new())
++                                .or_insert(IndexMap::default())
+                                 .insert(name.to_string(), def);
+                         }
+                         let index = self.runtime_import(path);
+@@ -1692,7 +1693,7 @@
+             },
+ 
+             ComponentItemDef::Instance(instance) => {
+-                let mut exports = IndexMap::new();
++                let mut exports = IndexMap::default();
+                 match instance {
+                     ComponentInstanceDef::Intrinsics => {
+                         bail!(
+diff -ruN a/wasmtime-environ/src/component/translate.rs nostd/wasmtime-environ/src/component/translate.rs
+--- a/wasmtime-environ/src/component/translate.rs
++++ nostd/wasmtime-environ/src/component/translate.rs
+@@ -10,7 +10,7 @@
+ };
+ use core::str::FromStr;
+ use cranelift_entity::{EntityRef, SecondaryMap};
+-use indexmap::IndexMap;
++use crate::index_map::IndexMap;
+ use std::collections::{HashMap, HashSet};
+ use std::mem;
+ use wasmparser::component_types::{
+diff -ruN a/wasmtime-environ/src/lib.rs nostd/wasmtime-environ/src/lib.rs
+--- a/wasmtime-environ/src/lib.rs
++++ nostd/wasmtime-environ/src/lib.rs
+@@ -20,6 +20,15 @@
+ pub mod graphs;
+ pub mod prelude;
+ 
++// `IndexMap`: its default hasher, `std`'s `RandomState`, needs the
++// operating system.
++pub(crate) mod index_map {
++    #[cfg(feature = "std")]
++    pub type IndexMap<K, V> = indexmap::IndexMap<K, V>;
++    #[cfg(not(feature = "std"))]
++    pub type IndexMap<K, V> = indexmap::IndexMap<K, V, hashbrown::DefaultHashBuilder>;
++}
++
+ mod address_map;
+ mod frame_table;
+ #[macro_use]
+diff -ruN a/wasmtime-winch/Cargo.toml nostd/wasmtime-winch/Cargo.toml
+--- a/wasmtime-winch/Cargo.toml
++++ nostd/wasmtime-winch/Cargo.toml
+@@ -41,10 +41,7 @@
+ 
+ [dependencies.gimli]
+ version = "0.33.0"
+-features = [
+-    "read",
+-    "std",
+-]
++features = ["read"]
+ default-features = false
+ 
+ [dependencies.log]
+@@ -56,7 +53,6 @@
+ features = [
+     "read_core",
+     "elf",
+-    "std",
+ ]
+ default-features = false
+ 
+@@ -117,3 +113,9 @@
+     "cfg(fuzzing)",
+     "cfg(gc_zeal)",
+ ]
++
++# The blob's stand-in for `std` (blob/std): there is no real one on its
++# bare-metal target.
++[dependencies.std]
++package = "watigo-blob-std"
++path = "../../std"
+diff -ruN a/winch-codegen/Cargo.toml nostd/winch-codegen/Cargo.toml
+--- a/winch-codegen/Cargo.toml
++++ nostd/winch-codegen/Cargo.toml
+@@ -57,6 +57,7 @@
+ 
+ [dependencies.regalloc2]
+ version = "0.15.2"
++default-features = false
+ 
+ [dependencies.smallvec]
+ version = "1.15.1"
+@@ -64,10 +65,10 @@
+ 
+ [dependencies.target-lexicon]
+ version = "0.13.5"
+-features = ["std"]
+ 
+ [dependencies.thiserror]
+ version = "2.0.17"
++default-features = false
+ 
+ [dependencies.wasmparser]
+ version = "0.263.0"
+@@ -124,3 +125,9 @@
+     "cfg(fuzzing)",
+     "cfg(gc_zeal)",
+ ]
++
++# The blob's stand-in for `std` (blob/std): there is no real one on its
++# bare-metal target.
++[dependencies.std]
++package = "watigo-blob-std"
++path = "../../std"

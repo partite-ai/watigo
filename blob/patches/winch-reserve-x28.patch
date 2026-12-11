@@ -1,0 +1,76 @@
+diff -ruN a/winch-codegen/src/isa/aarch64/abi.rs b/winch-codegen/src/isa/aarch64/abi.rs
+--- a/winch-codegen/src/isa/aarch64/abi.rs
++++ b/winch-codegen/src/isa/aarch64/abi.rs
+@@ -8,7 +8,7 @@
+ #[derive(Default)]
+ pub(crate) struct Aarch64ABI;
+ 
+-/// The x28 register serves as the shadow stack pointer. For further details,
++/// The x27 register serves as the shadow stack pointer. For further details,
+ /// please refer to [`crate::isa::aarch64::regs::shadow_sp`].
+ ///
+ /// This register is designated as callee-saved to prevent corruption during
+@@ -64,7 +64,7 @@
+         // │          │
+         // │          │
+         // │          │
+-        // │   x28    │
++        // │   x27    │
+         // └──────────┴ -> 32
+         Self::arg_base_offset() + SHADOW_STACK_POINTER_SLOT_SIZE
+     }
+diff -ruN a/winch-codegen/src/isa/aarch64/masm.rs b/winch-codegen/src/isa/aarch64/masm.rs
+--- a/winch-codegen/src/isa/aarch64/masm.rs
++++ b/winch-codegen/src/isa/aarch64/masm.rs
+@@ -605,7 +605,7 @@
+         move_args(self, scratch_size)?;
+ 
+         self.finish_tail_call_frame(plan.callee_args_from_fp, |masm| {
+-            // The tail callee will save FP, LR, and x28 into its replacement frame.
++            // The tail callee will save FP, LR, and x27 into its replacement frame.
+             masm.load_ptr(Address::from_shadow_sp(0), writable!(regs::fp()))?;
+             masm.load_ptr(
+                 Address::from_shadow_sp(i64::from(word_bytes)),
+@@ -2817,7 +2817,7 @@
+     }
+ 
+     // Copies the value of the stack pointer to the shadow stack
+-    // pointer: mov x28, sp
++    // pointer: mov x27, sp
+ 
+     // This function is called at the epilogue.
+     fn move_sp_to_shadow_sp(&mut self) {
+@@ -2842,7 +2842,7 @@
+     }
+ 
+     // Copies the value of the shadow stack pointer to the stack pointer: mov
+-    // sp, x28.
++    // sp, x27.
+     //
+     // This function is usually called when the space is claimed, e.g., via
+     // a push, when stack space is reserved explicitly or after emitting code
+diff -ruN a/winch-codegen/src/isa/aarch64/regs.rs b/winch-codegen/src/isa/aarch64/regs.rs
+--- a/winch-codegen/src/isa/aarch64/regs.rs
++++ b/winch-codegen/src/isa/aarch64/regs.rs
+@@ -133,6 +133,13 @@
+ ///   Aarch64's ABI.
+ /// * SSP is not available during register allocation.
+ pub(crate) const fn shadow_sp() -> Reg {
++    xreg(27)
++}
++
++/// Reserved: never read or written, as with Cranelift's `reserve_x28`
++/// setting. Go keeps the current goroutine in x28, and its signal handler
++/// reads it there.
++const fn reserved() -> Reg {
+     xreg(28)
+ }
+ 
+@@ -144,6 +151,7 @@
+     | (1 << lr().hw_enc())
+     | (1 << zero().hw_enc())
+     | (1 << shadow_sp().hw_enc())
++    | (1 << reserved().hw_enc())
+     | (1 << vmctx().hw_enc());
+ /// Bitmask to represent the available general purpose registers.
+ const ALLOCATABLE_GPR: u32 = u32::MAX & !NON_ALLOCATABLE_GPR;

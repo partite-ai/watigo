@@ -1,0 +1,6 @@
+# LF everywhere, on Windows too: tests compare generated code and test
+# inputs byte for byte.
+* text=auto eol=lf
+*.gz binary
+*.wasm binary
+*.cwasm binary

@@ -1,0 +1,52 @@
+# trim-paths: panic locations name crates as "cranelift-codegen-0.138.1/src/..."
+# rather than by absolute path, so the blobs don't depend on (or reveal) where
+# they were built. Unstable; build.sh already sets RUSTC_BOOTSTRAP=1.
+cargo-features = ["trim-paths"]
+
+[package]
+name = "watigo-blob"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+# The wasmtime runtime built for a bare-metal target (no OS, no libc) and
+# linked into a self-contained ELF image that the Go runtime loads and calls
+# without cgo. See build.sh and internal/rt.
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+# gc: Wasm GC and exceptions; gc-drc: the deferred reference counting collector.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "custom-sync-primitives", "custom-virtual-memory", "custom-native-signals", "gc", "gc-drc"] }
+dlmalloc = { version = "0.2.4", default-features = false }
+
+[features]
+default = ["component-model"]
+component-model = ["wasmtime/component-model"]
+# Cranelift, wasmtime's optimizing compiler, and Winch, its baseline one.
+compiler = ["wasmtime/cranelift", "wasmtime/winch", "wasmtime/custom-parallel"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+trim-paths = "all"
+
+[workspace]
+
+[patch.crates-io]
+wasmtime = { path = "vendor/wasmtime" }
+wasmtime-internal-cranelift = { path = "vendor/wasmtime-cranelift" }
+wasmtime-environ = { path = "vendor/wasmtime-environ" }
+cranelift-codegen = { path = "vendor/cranelift-codegen" }
+cranelift-bforest = { path = "vendor/cranelift-bforest" }
+cranelift-entity = { path = "vendor/cranelift-entity" }
+cranelift-native = { path = "vendor/cranelift-native" }
+wasmtime-internal-winch = { path = "vendor/wasmtime-winch" }
+winch-codegen = { path = "vendor/winch-codegen" }
