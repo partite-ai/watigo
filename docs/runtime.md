@@ -142,7 +142,7 @@ All memory native code uses is mapped by Go directly from the OS (`mmap`, or `Vi
 Each linear memory, and each GC heap, reserves 4 GiB of address space when it's made: all a 32-bit memory can address. Growing makes more of the reservation accessible (the `vm` exit). A memory never moves, growing never copies, and compiled code can keep its base in a register (`memory_may_move(false)`, `memory_reservation_for_growth(0)`).
 
 - A reservation costs address space, and memory only for the pages touched. Fresh pages are zero, so making a memory doesn't clear it.
-- Memories are initialized by copying their data segments: wasmtime's copy-on-write memory images are off.
+- Memories are initialized by copying: each memory's data segments are merged into one image when the module is compiled (`memory_init_cow(true)`), and instantiation copies that image in. Nothing is mapped copy-on-write: the platform hooks report no image support, so wasmtime falls back to copying. (Without the merge, each data segment would get its own call in a compiled startup function; for a Go module's 100,000 segments that function takes Cranelift tens of seconds to compile.)
 - With signals-based traps, a 32 MiB guard region follows the reservation, and accesses to 32-bit memories need no bounds checks ([traps.md](traps.md)).
 - A 64-bit memory has the same 4 GiB reservation, so it can't grow past 4 GiB, and its accesses are bounds-checked.
 - Each memory's reservation counts against the process's address space whatever its size; `Limits.Memories` caps how many a store can make ([core.md](core.md)).

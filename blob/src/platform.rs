@@ -103,8 +103,11 @@ pub extern "C" fn wasmtime_page_size() -> usize {
     host().page_size
 }
 
-// Memory images: none, so memories are initialized by copying data segments
-// (memory_init_cow is off, so these aren't called).
+// Memory images: none. memory_init_cow is on, so wasmtime merges a memory's
+// data segments into one image at compile time, and asks for a copy-on-write
+// mapping of it here at instantiation: answering "no image" makes it copy the
+// image in instead (the module's startup function). map_at is only called for
+// an image, so never.
 #[unsafe(no_mangle)]
 pub extern "C" fn wasmtime_memory_image_new(
     _ptr: *const u8,

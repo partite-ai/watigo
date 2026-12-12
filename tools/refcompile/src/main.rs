@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     config.memory_guard_size(if signal_traps { 32 << 20 } else { 0 });
     config.memory_reservation_for_growth(0);
     config.memory_may_move(false);
-    config.memory_init_cow(false);
+    config.memory_init_cow(true);
     config.cranelift_opt_level(wasmtime::OptLevel::Speed);
     let engine = wasmtime::Engine::new(&config)?;
     let artifact = engine.precompile_module(&wasm)?;

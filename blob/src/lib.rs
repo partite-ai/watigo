@@ -260,7 +260,14 @@ pub unsafe extern "C" fn wg_engine_new(
         c.memory_guard_size(if signal_traps { 32 << 20 } else { 0 });
         c.memory_reservation_for_growth(0);
         c.memory_may_move(false);
-        c.memory_init_cow(false);
+        // Merge each memory's data segments into one image at compile time,
+        // so that instantiation copies it in with one call. This doesn't map
+        // anything copy-on-write: the platform has no memory images
+        // (platform.rs), so memories are still initialized by copying. With
+        // it off, the module's startup function would initialize every data
+        // segment separately, one call apiece: Go writes 100,000 segments,
+        // which makes a function Cranelift takes 20 s or more to compile.
+        c.memory_init_cow(true);
         c.epoch_interruption(true);
         // Wasm GC, and exceptions, which wasmtime builds on its GC heap.
         // DRC: the copying collector, which Collector::Auto would pick, is
